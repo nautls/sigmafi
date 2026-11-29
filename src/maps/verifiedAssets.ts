@@ -53,5 +53,9 @@ export const VERIFIED_ASSETS: VerifiedAsset[] = [
   {
     tokenId: "7ba2a85fdb302a181578b1f64cb4a533d89b3f8de4159efece75da41041537f9",
     metadata: { name: "GORT", decimals: 0 }
+  },
+  {
+    tokenId: "c1980d829988229516430a47a5eca376060b6ce859616db0936e78ab25cb6de7",
+    metadata: { name: "LIT", decimals: 9 }
   }
 ];

@@ -1,0 +1,222 @@
+/**
+ * SECURITY AUDIT BOUNDARY: Pinned Lithos Collateral Market mainnet constants.
+ *
+ * Every token ID, ErgoTree, context variable script, hash, and address is pinned from
+ * the live mainnet deployment (Lithos Client 1.0.0 / EMISSIONS-IMPLEMENTATION.MD
+ * Appendices A & B). Zero Vue/Pinia/DOM imports.
+ *
+ * Rule 5: `verifyPinnedConstants()` cryptographically verifies every pinned tree,
+ * var 64/65 script body hash, guard constant embedding, and mainnet address encoding.
+ * Any mismatch halts Joins immediately.
+ */
+import { ErgoAddress, FEE_CONTRACT, Network } from "@fleet-sdk/core";
+import { blake2b256, hex } from "@fleet-sdk/crypto";
+import { decode } from "@fleet-sdk/serializer";
+
+// ─── Mainnet Token & NFT IDs (Appendix A) ────────────────────────────────────
+
+export const LITHOS_EMISSION_NFT =
+  "1ddb641b785e9ac9baf455f64932295e48cbbf4aadc9645f74065d58d09cdc47";
+
+export const LITHOS_CONFIG_NFT =
+  "34a44f069c15ff92038803c6c21194f2c9a194f3a610c40ee1ef2773bdfc5c35";
+
+export const LITHOS_QUEUE_TOKEN_ID =
+  "3508c83c692de0ac9dabe1ed6a57a36abe5fed40fba5e497967a848ee423bc08";
+
+export const LITHOS_COLLATERAL_TOKEN_ID =
+  "a8a790e784e93ac0e68649181ae3d251e84fb5c741624100e7e945ae1e82dc98";
+
+export const LITHOS_LIT_TOKEN_ID =
+  "c1980d829988229516430a47a5eca376060b6ce859616db0936e78ab25cb6de7";
+
+export const LITHOS_LIT_DECIMALS = 9;
+
+export const EIP27_REEMISSION_TOKEN_ID =
+  "d9a2cc8a09abfaed87afacfbb7daee79a6b26f10c6613fc13d3f3953e5521d1a";
+
+export const LITHOS_MINER_FEE_ERGO_TREE = FEE_CONTRACT;
+
+// ─── Pinned blake2b256 Hashes (Appendix A) ───────────────────────────────────
+
+export const LITHOS_GUARD_TREE_HASH =
+  "dc602a1c259f6399fb07296e9a26b368fd89d30e3f4cc71ce6e15af63a566eea";
+
+export const LITHOS_GATE_TREE_HASH =
+  "b4c11d0e04ff78de8d302c19cbc740ff7e88068aaf6db6c85a0d9769468057d8";
+
+export const LITHOS_COLLATERAL_TREE_HASH =
+  "8b46196f81955540d84d8900c428cdeb86046f845893611ede69e80a6fb42dcd";
+
+/** blake2b256 of raw var 64 script bytes (without 0e + VLQ length prefix). */
+export const LITHOS_EMISSION_SCRIPT_HASH =
+  "cc449d8400cf03bbbe16d387e5764d60409c1ea4cea6f219fda33449a5a7fae3";
+
+/** blake2b256 of raw var 65 script bytes (without 0e + VLQ length prefix), must equal config R5. */
+export const LITHOS_ENFORCER_SCRIPT_HASH =
+  "c5a8fa45ce5124968fd4ce5af2c519204b843249f8fddee7065719072350a619";
+
+// ─── Mainnet ErgoTrees & Context Extension Scripts (Appendix B) ──────────────
+
+/** Emission guard — the emission box's ErgoTree (185 bytes). */
+export const LITHOS_GUARD_TREE =
+  "1bb6010604000e2034a44f069c15ff92038803c6c21194f2c9a194f3a610c40ee1ef2773bdfc5c3504000e20cc449d8400cf03bbbe16d387e5764d60409c1ea4cea6f219fda33449a5a7fae304000e201ddb641b785e9ac9baf455f64932295e48cbbf4aadc9645f74065d58d09cdc47d801d601b2db6501fe730000ea02ea02d1ededed9373018cb2db630872017302000193cbe4e3400e730393cbe4e3410ee4c67201050e938cb2db6308a7730400017305d40840d40841";
+
+/** Emission gate — queue and proof-of-spend boxes (59 bytes). */
+export const LITHOS_GATE_TREE =
+  "1b3903040004000e201ddb641b785e9ac9baf455f64932295e48cbbf4aadc9645f74065d58d09cdc47d1938cb2db6308b2a4730000730100017302";
+
+/** Collateral — live collateral boxes (933 bytes). */
+export const LITHOS_COLLATERAL_TREE =
+  "1ba20730040005320e20c1980d829988229516430a47a5eca376060b6ce859616db0936e78ab25cb6de705000400050004020500040201010e214ec61f485b98eb87153f7c57db4f5ecd75556fddbc403b41acf8441fde8e16090004400400060100040604000402040405000440050205000500050205000400020005000580897a010105000400020005000580897a01010400020005000e20b4c11d0e04ff78de8d302c19cbc740ff7e88068aaf6db6c85a0d9769468057d8040005020400040004000e2034a44f069c15ff92038803c6c21194f2c9a194f3a610c40ee1ef2773bdfc5c3504000101d810d601b2a5730000d602e4c6a706410c4d0ed6038c720201d6049972039d72037301d6057302d606860272057303d607e4c672010464d608e4c672010711d6097ea305d60ab2db63087201730400d60bc5a7d60cdb6308a7d60d8c720202d60eb0720d7305d9010e414d0e9a8c720e018c8c720e0202d60f998cb2720c7306017206029a7203720ed610e4c6a70508ea02d19683060196830d0192c1720199c1a7e4c6a7040593cbc27201e4c6a7080e959172047307d801d611b2db630872017308017206ed938c7211017205938c721102720473099683060193db64017207730adb64057207db64067207db6407720793db64037207730befe6db6404720793e4c672010504730c93e4c672010606730d93b17208730e93b27208730f00720993b27208731000720993b27208731100731293b1e4c67201080e7313ed938c720a01720b938c720a02731493b0a57315d9011141639a8c721101b0db63088c7211027316d90113414d0ed802d6158c721302d6168c72130195938c721501720b9a72168c721502721673179591720f7318aea5d9011163d801d613b2db630872117319018602830102731a731bededed93c27211d0721092c17211731c938c7213017205938c721302720f731d9591720e731eaf720dd901114d0eaea5d9011363d801d615b2db63087213731f01860283010273207321ededed93cbc272138c72110192c172137322938c7215017205938c7215028c7211027323aea5d9011163d801d613b2db63087211732401860283010273257326edededed93cbc272117327938c7213018cb2720c73280001938c7213027329938cc7721101a393e4c67211040ecbd0721093d07210d0cddb6906db6503fe93c5b2a4732a00720b95947ee4c6a7070204732bd801d611b2db6501fe732c00ea02d1ed93732d8cb2db63087211732e000193cbe4e3000ee4c67211060ed40800d1732f";
+
+/** Var 64 — emission script, Coll[Byte] prefix `0edc0b` included (1,503 bytes). */
+export const LITHOS_VAR64_EMISSION_SCRIPT_HEX =
+  "0edc0bd828d601e4e30002d6020e20b4c11d0e04ff78de8d302c19cbc740ff7e88068aaf6db6c85a0d9769468057d8d603db6308a7d604b27203040200d6058c720401d6060e20c1980d829988229516430a47a5eca376060b6ce859616db0936e78ab25cb6de7d607b2a5040000d608db63087207d609b27208040200d60ab27208040400d60bb27203040400d60c8c720b01d60d9683060193c5b2a4040000c5a793c2a7c2720793c1a7c1720793b27208040000b27203040000938c7209017205938c720a01720cd60ed9010e0eb0a40500d9011041639a8c721001b0db63088c7210020500d90112414d0ed802d6148c721202d6158c72120195938c721401720e9a72158c7214027215d60f8c720402d6108c720b02d6118c720902d6128c720a02d613e4c672070404d614e4c6a70404d615e4c67207051ad616e4c6a7051ad617860272060500d618b272080406017217d6198cb27203040601721702d61ae5e301040401d61b9d72140490a10fd61c958f721b04100580e0b38a93080500d61d9a9592721404d0ecd8020500958f721b041c990580a094a58d1d9c7e9d721b0404050580d0dbc3f402958f721b04209593721b041c0580f092cbdd080580a0b787e9050580d0dbc3f402721cd61e958f7219721d7219721dd61fb2a4040200d620db6308721fd6218301020200d622860272210500d623b272200402017222d6248c722302d6259592721e721c721c0500d626e4c6b2db6501fe040000070ed6278c721801d6288c721802959372010200d806d629b2a5040200d62adb63087229d62bb2722a040000d62cb2722a040201860283010202000500d62d7227d62e7228d1eded720d9683080193cbc272297202938c722b017205938c722b02050290b1722a0404ec938c722c017206938c722c020500e6c672290508e6c672290405e6c6722906029683090193da720e017205720f93da720e01720c721093721199720f050293721272109372137214937215721693722d720693722e721993b17208b17203959372010201d80dd629721fd62a7220d62bd0e4c672290508d62ccb722bd62d8fb1721604c801d62eb2a5040200d62fdb6308722ed630b2722f040000d6317221d6327222d633b2722f0402017232d6347223d6359a720f0502d1edededededed720d9683020193cbc272297202938cb2722a040000017205efae7216d901360e937236722c95722d937215b3721683010e722cd801d636b2a40404009683050193cbc272367202938cb2db6308723604000001720c8f8cc7723601a393b27216721a00e4c67236040e937215dc0c14721602721a722c96830d0193cbc2722e0e208b46196f81955540d84d8900c428cdeb86046f845893611ede69e80a6fb42dcd938c723001720c938c723002050290b1722f0404ec938c7233017206d801d6367224939a721e72360500938c7233029a721e722493e4c6722e06410c4d0e860299721e722595917225050083034d0e86020e2008738734b8c85f5f555fca9f3e9c8850e37c98557cbca0556d771b47b0374f2b0580a0b787e90586020e204c59c15a6cd475b6bd2a36896d7f0e6f2fe2630e1d97ee6022651a2a4cb192710580e8eda1ba0186020e20bd2aca6db249a677755565ac7ec09fb657c9b61fe80b1a4233332ca4f0cded180580d88ee16f83004d0e92c1722ec1722993e4c6722e0405e4c67229040593d0e4c6722e0508722b93e4c6722e0702e4c67229060293e4c6722e080e722693b17226044095917219721eeded9372277206937228997219721e93b17208040893b172080406968304019372139a7214040293da720e0172057235937211723595722ded93da720e01720c72109372129972100502ed93da720e01720c9a721005029372127210959372010202d802d629b2a4040200d62a9a720f0502d1ededed720d9683020193cbc272297202938cb2db63087229040000017205ae7216d9012b0e93722bcbd0e4c672290508968309019372137214937215721693da720e017205722a93da720e01720c7210937211722a93721272109372277206937228721993b17208b17203d10100";
+
+/** Var 65 — enforcer script, Coll[Byte] prefix `0ea503` included (424 bytes). */
+export const LITHOS_VAR65_ENFORCER_SCRIPT_HEX =
+  "0ea503d808d601e4dc650cfe020300020002d602b2a5040000d603e4c672020605d604b2a4040000d605e4c672040605d606e4c672040705d607e4c672020705d6080e20c1980d829988229516430a47a5eca376060b6ce859616db0936e78ab25cb6de7959372010200d808d609b2a5040200d60ae4dc650cfe020300020207d60be4c672090405d60c99720b0580ade204d60db2db63087209040201860272080500d60ee4c6b2db6501fe0400000411d60f9a7eb2720e040000069c7eb2720e040400067e997206720506d610b2720e040200d1ed9683020193720372059372079a720605029683090193e4c672090705720693d0e4c672090508d0cd720a94b2db0702720a040000020092720c050092c172099a9a0580ce98d715720b9c720c7e040805938c720d029592720f7e72100672107d720f05938c720d017208937ee4c672090602040400efe6c67209080e959372010201d1ed9683030193e4c6b2a4040200070572059372039a720505029372077206efe6c6b2a5040200090e959372010202d19683030193e4c6b2a4040200070572059372039a720505029372077206d10100";
+
+/** Miner reward script wrapping a 33-byte compressed public key: `prefix + pk + suffix`. */
+export const MINER_REWARD_TREE_PREFIX = "100204a00b08cd";
+export const MINER_REWARD_TREE_SUFFIX = "ea02d192a39a8cc7a70173007301";
+
+/** EIP-27 pay-to-reemission contract ErgoTree (mainnet). */
+export const EIP27_PAY_TO_REEMISSION_TREE =
+  "193c03040004000e20d3feeffa87f2df63a7a15b4905e618ae3ce4c69a7975f171bd314d0b877927b8d1938cb2e4c6b2a5730000020c4d0e730100017302";
+
+// ─── Mainnet P2S Addresses (Appendix A) ──────────────────────────────────────
+
+export const LITHOS_GATE_ADDRESS =
+  "4bvZT5H4tkhhnLxPzyp7MooTfqmvigpHTeiV4XHBHzxXRdNHtTcsCu3n1BJpDRKYWQjADPCsWZnRXnqHn5RwjbK";
+
+export const LITHOS_GUARD_ADDRESS =
+  "5r7K4icftQcNMNrkL5g8hCCrBM8tnx5HeCHTgsS77H9uePoTZ39kzLJoF7ydS9BS6efQWgHxVqVUdTMdky7ZbcPBSQ3Ln1BWTdcE9NnPCovcG7qCw2UPzN4ZVxw7Y5AXDtDBywVJVQMsh7pPKvkeLRAXnShkzQ8iij3cNcMM2ietUY4AiAjiLLizjMd5JpWsqwawKtasgKEGzVcskKndioae6vRAXym6mDms2gAc8ExhozeEHGaBjbubqv7PE43NKZB";
+
+export const LITHOS_COLLATERAL_ADDRESS = ErgoAddress.fromErgoTree(
+  LITHOS_COLLATERAL_TREE,
+  Network.Mainnet
+).toString();
+
+// ─── Protocol & Economic Constants (§1.5, §2, Appendix A) ────────────────────
+
+export const LITHOS_ACTIVE_SET_SIZE = 100;
+export const LITHOS_COINBASE_LOCK_BLOCKS = 720;
+export const LITHOS_RETIRING_HOLD_BLOCKS = 50;
+export const LITHOS_AGE_PRIORITY_THRESHOLD = 7_200;
+export const LITHOS_EMISSION_BOX_VALUE = 10_000_000n;
+
+/** Enforcer money constants (nanoERG). */
+export const LITHOS_ASSUMED_NET_BLOCK_REWARD = 3_000_000_000n;
+export const LITHOS_POOL_FEE_CAP = 90_000_000n;
+export const LITHOS_DUST_BUDGET = 5_000_000n;
+export const LITHOS_POOL_MULTIPLE = 4n;
+export const LITHOS_PRINCIPAL_FLOOR = 2_915_000_000n; // 3 - 0.09 + 0.005 ERG
+export const LITHOS_ENFORCER_BASE_VALUE = 2_910_000_000n;
+export const LITHOS_PRIORITY_FEE_SOFT_MIN = 1_000_000n; // 0.001 ERG client convention
+export const LITHOS_PRIORITY_FEE_BREAKEVEN = 85_000_000n; // > 0.085 ERG loses vs 3 ERG coinbase
+export const LITHOS_PERMIT_RETURN_ERG = 1_000_000n; // 0.001 ERG returned with permit
+export const LITHOS_JOIN_TX_FEE = 1_000_000n; // 0.001 ERG observed mainnet join fee
+export const LITHOS_CLAIM_TX_FEE = 1_000_000n; // 0.001 ERG standard claim fee
+export const LITHOS_BLOCKS_PER_DAY = 720;
+
+export const LITHOS_AVOID_FUNDING_TOKENS: ReadonlySet<string> = new Set([
+  LITHOS_EMISSION_NFT,
+  LITHOS_CONFIG_NFT,
+  LITHOS_QUEUE_TOKEN_ID,
+  LITHOS_COLLATERAL_TOKEN_ID
+]);
+
+// ─── Cryptographic Pin Verification (Rule 5 & §8 Step 1) ─────────────────────
+
+export interface LithosPinVerificationResult {
+  readonly ok: boolean;
+  readonly errors: readonly string[];
+}
+
+function shaBlake2b256Hex(bytes: Uint8Array): string {
+  return hex.encode(blake2b256(bytes)).toLowerCase();
+}
+
+export function extractSigmaCollByteBody(serializedHex: string): Uint8Array | null {
+  try {
+    const parsed = decode<Uint8Array>(serializedHex);
+    if (!parsed || !(parsed.data instanceof Uint8Array)) return null;
+    return parsed.data;
+  } catch {
+    return null;
+  }
+}
+
+let cachedPinResult: LithosPinVerificationResult | null = null;
+
+/**
+ * Verifies every compiled mainnet constant in this module against Appendix A hashes
+ * and guard-script embedded constants. Cached after first run since constants are immutable.
+ */
+export function verifyPinnedConstants(): LithosPinVerificationResult {
+  if (cachedPinResult) return cachedPinResult;
+  const errors: string[] = [];
+
+  const guardHash = shaBlake2b256Hex(hex.decode(LITHOS_GUARD_TREE));
+  if (guardHash !== LITHOS_GUARD_TREE_HASH) {
+    errors.push(`Guard tree hash mismatch: got ${guardHash}, expected ${LITHOS_GUARD_TREE_HASH}`);
+  }
+
+  const gateHash = shaBlake2b256Hex(hex.decode(LITHOS_GATE_TREE));
+  if (gateHash !== LITHOS_GATE_TREE_HASH) {
+    errors.push(`Gate tree hash mismatch: got ${gateHash}, expected ${LITHOS_GATE_TREE_HASH}`);
+  }
+
+  const collatHash = shaBlake2b256Hex(hex.decode(LITHOS_COLLATERAL_TREE));
+  if (collatHash !== LITHOS_COLLATERAL_TREE_HASH) {
+    errors.push(
+      `Collateral tree hash mismatch: got ${collatHash}, expected ${LITHOS_COLLATERAL_TREE_HASH}`
+    );
+  }
+
+  const var64Body = extractSigmaCollByteBody(LITHOS_VAR64_EMISSION_SCRIPT_HEX);
+  if (!var64Body || var64Body.length !== 1500) {
+    errors.push(
+      `Var 64 emission script body invalid length: got ${var64Body ? var64Body.length : "null"}, expected 1500`
+    );
+  } else {
+    const var64Hash = shaBlake2b256Hex(var64Body);
+    if (var64Hash !== LITHOS_EMISSION_SCRIPT_HASH) {
+      errors.push(
+        `Var 64 hash mismatch: got ${var64Hash}, expected ${LITHOS_EMISSION_SCRIPT_HASH}`
+      );
+    }
+    if (!LITHOS_GUARD_TREE.toLowerCase().includes(`0e20${var64Hash}`)) {
+      errors.push("Guard ErgoTree does not embed pinned var 64 emission script hash.");
+    }
+  }
+
+  const var65Body = extractSigmaCollByteBody(LITHOS_VAR65_ENFORCER_SCRIPT_HEX);
+  if (!var65Body || var65Body.length !== 421) {
+    errors.push(
+      `Var 65 enforcer script body invalid length: got ${var65Body ? var65Body.length : "null"}, expected 421`
+    );
+  } else {
+    const var65Hash = shaBlake2b256Hex(var65Body);
+    if (var65Hash !== LITHOS_ENFORCER_SCRIPT_HASH) {
+      errors.push(
+        `Var 65 hash mismatch: got ${var65Hash}, expected ${LITHOS_ENFORCER_SCRIPT_HASH}`
+      );
+    }
+  }
+
+  const derivedGuardAddr = ErgoAddress.fromErgoTree(LITHOS_GUARD_TREE, Network.Mainnet).toString();
+  if (derivedGuardAddr !== LITHOS_GUARD_ADDRESS) {
+    errors.push("Derived guard mainnet address does not match Appendix A.");
+  }
+
+  const derivedGateAddr = ErgoAddress.fromErgoTree(LITHOS_GATE_TREE, Network.Mainnet).toString();
+  if (derivedGateAddr !== LITHOS_GATE_ADDRESS) {
+    errors.push("Derived gate mainnet address does not match Appendix A.");
+  }
+
+  cachedPinResult = { ok: errors.length === 0, errors };
+  return cachedPinResult;
+}

@@ -30,12 +30,13 @@ import {
   zcApi,
   ZcDataSource
 } from "@/services/zcApi";
-import { useUIStore, useWalletStore, useZcStore } from "@/stories";
+import { useLithosStore, useUIStore, useWalletStore, useZcStore } from "@/stories";
 import { ZcMarket, ZcSearchHit } from "@/types/zc";
 import { shortenString } from "@/utils";
 import { formatApr, formatNumber, SIGUSD_TOKEN_ID } from "@/utils/zcMath";
 
 const zc = useZcStore();
+const lithos = useLithosStore();
 const wallet = useWalletStore();
 const ui = useUIStore();
 const route = useRoute();
@@ -369,6 +370,7 @@ const navItems = [
   { to: "/app/market", label: "Market", name: "zc-listings" },
   { to: "/app/studio", label: "Studio", name: "zc-studio" },
   { to: "/app/auctions", label: "Auctions", name: "zc-auctions" },
+  { to: "/app/lithos", label: "Lithos", name: "zc-lithos" },
   { to: "/app/portfolio", label: "Portfolio", name: "zc-portfolio" }
 ];
 </script>
@@ -449,6 +451,13 @@ const navItems = [
                 class="sf-mono rounded-[4px] bg-[color:var(--sf-cobalt-soft)] px-1.5 py-[1px] text-[10px] font-semibold text-[color:var(--sf-cobalt)]"
               >
                 {{ zc.auctionsCount }}
+              </span>
+              <span
+                v-else-if="item.name === 'zc-lithos' && lithos.claimableCount > 0"
+                class="sf-mono rounded-[4px] bg-[color:var(--sf-bid-soft)] px-1.5 py-[1px] text-[10px] font-semibold text-[color:var(--sf-bid)]"
+                :title="`${lithos.claimableCount} matured Lithos coinbase${lithos.claimableCount === 1 ? '' : 's'} ready to claim`"
+              >
+                {{ lithos.claimableCount }}
               </span>
               <span
                 v-else-if="item.name === 'zc-portfolio' && zc.portfolio.attentionCount > 0"
@@ -890,6 +899,12 @@ const navItems = [
             class="sf-mono rounded bg-[color:var(--sf-cobalt-soft)] px-1 text-[10px] text-[color:var(--sf-cobalt)]"
           >
             {{ zc.auctionsCount }}
+          </span>
+          <span
+            v-else-if="item.name === 'zc-lithos' && lithos.claimableCount > 0"
+            class="sf-mono rounded bg-[color:var(--sf-bid-soft)] px-1 text-[10px] text-[color:var(--sf-bid)]"
+          >
+            {{ lithos.claimableCount }}
           </span>
           <span
             v-else-if="item.name === 'zc-portfolio' && zc.portfolio.attentionCount > 0"

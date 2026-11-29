@@ -2,6 +2,7 @@ import { createRouter, createWebHashHistory, RouteRecordRaw } from "vue-router";
 import DashboardView from "./views/DashboardView.vue";
 import BondsMarketView from "./views/bonds/BondsMarketView.vue";
 import LandingView from "./views/landing/LandingView.vue";
+import LithosMarketView from "./views/lithos/LithosMarketView.vue";
 import V1Layout from "./views/v1/V1Layout.vue";
 import ZcAppLayout from "./views/zc/ZcAppLayout.vue";
 import ZcAuctionsView from "./views/zc/ZcAuctionsView.vue";
@@ -24,6 +25,7 @@ const routes: RouteRecordRaw[] = [
       { path: "bond/:id?", name: "zc-bond", component: ZcBondView },
       { path: "offer/:id?", name: "zc-offer", component: ZcOfferView },
       { path: "auctions", name: "zc-auctions", component: ZcAuctionsView },
+      { path: "lithos", name: "zc-lithos", component: LithosMarketView },
       { path: "portfolio", name: "zc-portfolio", component: ZcPortfolioView }
     ]
   },
