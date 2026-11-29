@@ -963,7 +963,7 @@ async function run() {
       const stream = new LithosHergmesStream();
       const explorer = new LithosExplorerClient(DEFAULT_LITHOS_EXPLORER_URL);
       try {
-        stream.attach(null, "https://hergmes.nautiluswallet.com");
+        stream.attach(null, "https://ergo-relay.nautiluswallet.com");
         const liveState = await stream.waitUntilLive(15_000);
         const snap = await scanLithosViaHergmesAndExplorer(liveState, explorer, {
           rateWindowBlocks: 5_040,
