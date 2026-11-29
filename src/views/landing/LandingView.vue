@@ -604,6 +604,14 @@ function openKya() {
               </li>
               <li>
                 <router-link
+                  to="/app/lithos"
+                  class="transition-colors hover:text-[color:var(--sf-ink)]"
+                >
+                  Lithos Collateral
+                </router-link>
+              </li>
+              <li>
+                <router-link
                   to="/app/portfolio"
                   class="transition-colors hover:text-[color:var(--sf-ink)]"
                 >

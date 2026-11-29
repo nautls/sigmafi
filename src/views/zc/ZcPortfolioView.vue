@@ -7,7 +7,7 @@ import {
   RefreshCwIcon,
   ZapIcon
 } from "@zhuowenli/vue-feather-icons";
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import CoverMeter from "./components/CoverMeter.vue";
 import ExecutionPreviewModal, { ExecutionPreviewPayload } from "./components/ExecutionPreviewModal.vue";
@@ -19,7 +19,7 @@ import ZcOrderMark from "./components/ZcOrderMark.vue";
 import AssetIcon from "@/components/AssetIcon.vue";
 import MarketCoin from "@/components/MarketCoin.vue";
 import { ERG_TOKEN_ID } from "@/constants";
-import { useWalletStore, useZcStore } from "@/stories";
+import { useLithosStore, useWalletStore, useZcStore } from "@/stories";
 import {
   ZcAskSummary,
   ZcAuctionLotSummary,
@@ -50,17 +50,24 @@ import {
   signedFormat,
   SIGUSD_TOKEN_ID
 } from "@/utils/zcMath";
+import LithosPositionsPanel from "@/views/lithos/components/LithosPositionsPanel.vue";
 
 const zc = useZcStore();
+const lithos = useLithosStore();
 const wallet = useWalletStore();
 const route = useRoute();
 
-type PortfolioTab = "lend" | "borrow" | "open" | "wraps";
+type PortfolioTab = "lend" | "borrow" | "open" | "wraps" | "lithos";
 
 function parseTabQuery(raw: unknown): PortfolioTab | null {
-  if (raw === "lend" || raw === "borrow" || raw === "open" || raw === "wraps") return raw;
+  if (raw === "lend" || raw === "borrow" || raw === "open" || raw === "wraps" || raw === "lithos") {
+    return raw;
+  }
   return null;
 }
+
+onMounted(() => lithos.start());
+onBeforeUnmount(() => lithos.stop());
 
 const initialTab = parseTabQuery(route.query.tab);
 const activeTab = ref<PortfolioTab>(initialTab ?? "lend");
@@ -75,6 +82,8 @@ function syncPortfolio() {
   void wallet.getBoxes(true);
   void zc.refresh();
   void zc.refreshPortfolio();
+  void lithos.refreshSnapshot(true);
+  void lithos.refreshCoinbases(true);
 }
 
 function onTxSubmitted() {
@@ -812,6 +821,20 @@ function previewUnwrap(w: ZcPortfolioWrap) {
             >
               Wraps &amp; Wallet · {{ zc.portfolio.wraps.length + zc.portfolio.walletTokens.length }}
             </button>
+            <button
+              type="button"
+              class="sf-seg-btn !h-7 !px-3 !text-[12px]"
+              :class="activeTab === 'lithos' ? 'is-active tone-cobalt' : ''"
+              @click="selectTab('lithos')"
+            >
+              <span>Lithos · {{ lithos.trackedPositions.length }}</span>
+              <span
+                v-if="lithos.claimableCount > 0"
+                class="sf-mono ml-1 rounded bg-[color:var(--sf-bid)] px-1 py-[1px] text-[9.5px] font-bold text-white"
+              >
+                {{ lithos.claimableCount }}
+              </span>
+            </button>
           </div>
 
           <div v-if="activeTab === 'lend'" class="sf-seg">
@@ -1502,7 +1525,7 @@ function previewUnwrap(w: ZcPortfolioWrap) {
         </div>
 
         <!-- TAB 4: CUSTODY WRAPS & WALLET ASSETS -->
-        <div v-else class="space-y-4 p-4">
+        <div v-else-if="activeTab === 'wraps'" class="space-y-4 p-4">
           <!-- Wraps & Wrappable LP NFTs -->
           <div class="space-y-2">
             <div class="flex items-center justify-between">
@@ -1716,6 +1739,23 @@ function previewUnwrap(w: ZcPortfolioWrap) {
               </div>
             </div>
           </div>
+        </div>
+
+        <!-- TAB 5: LITHOS COLLATERAL & COINBASES -->
+        <div v-else class="p-4">
+          <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <span class="sf-mono text-[10.5px] font-semibold uppercase tracking-[0.09em] text-[color:var(--sf-muted)]">
+              Lithos Collateral Positions &amp; EIP-27 Coinbases
+            </span>
+            <router-link
+              to="/app/lithos"
+              class="sf-mono inline-flex items-center gap-1 text-[11px] font-semibold text-[color:var(--sf-cobalt)] hover:underline"
+            >
+              <span>Open Lithos Market</span>
+              <arrow-up-right-icon class="h-3 w-3" />
+            </router-link>
+          </div>
+          <lithos-positions-panel />
         </div>
       </section>
     </template>
