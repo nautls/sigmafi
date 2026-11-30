@@ -24,6 +24,7 @@ import {
   LithosHergmesLiveState,
   LithosHistoricalClient,
   LithosMempoolTx,
+  LithosRefusalError,
   LithosScanError,
   LithosTipChangedError,
   mapHergmesLithosBox
@@ -125,6 +126,26 @@ export interface LithosMarketSnapshot {
   readonly measuredBlocksPerDay: number | null;
   readonly recentBlocksCount: number;
   readonly recentBlocksWindow: number;
+}
+
+/** An already built Join can only use the same emission input, config and free lender key. */
+export function assertLithosJoinContext(
+  reviewed: LithosMarketSnapshot,
+  live: LithosMarketSnapshot,
+  lenderKeyHash: string
+): void {
+  if (!live.pinsValid || !live.completenessOk || live.mempoolFork) {
+    throw new LithosConflictError(live.joinBlockReason || "The live Join state could not be verified.");
+  }
+  const exclusion = live.excludedKeys.get(lenderKeyHash);
+  if (exclusion) {
+    throw new LithosRefusalError(`The lender key is no longer free (${exclusion.detail}). Choose a free address.`);
+  }
+  if (live.sourceMode !== reviewed.sourceMode ||
+      live.tipEmission.box.boxId !== reviewed.tipEmission.box.boxId ||
+      live.config.box.boxId !== reviewed.config.box.boxId) {
+    throw new LithosConflictError("The emission or configuration changed during Join. Review the updated quote.");
+  }
 }
 
 function addExclusion(

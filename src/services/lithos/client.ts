@@ -593,12 +593,30 @@ export class LithosExplorerClient implements LithosHistoricalClient {
       throw new LithosScanError("Malformed historical gate-box page from Explorer.", 502);
     }
 
-    const total = Number(firstPage.total ?? firstPage.items.length);
+    const total = firstPage.total == null ? NaN : Number(firstPage.total);
+    if (!Number.isSafeInteger(total) || total < 0 || firstPage.items.length !== Math.min(total, EXPLORER_MAX_PAGE_SIZE)) {
+      throw new LithosScanError("Incomplete initial gate history page from Explorer.", 502);
+    }
+
+    const readPage = async (offset: number, limit: number): Promise<readonly ExplorerRawBox[]> => {
+      const page = await this.getJson<ExplorerPage<ExplorerRawBox>>(
+        `${basePath}?offset=${offset}&limit=${limit}`,
+        signal
+      );
+      if (!page || !Array.isArray(page.items) || Number(page.total) !== total ||
+          page.items.length !== Math.min(limit, total - offset)) {
+        throw new LithosScanError("Incomplete or changing gate history page from Explorer.", 502);
+      }
+      return page.items;
+    };
     const collected = new Map<string, ChainBox>();
     const addPage = (rows: readonly ExplorerRawBox[]): number => {
       let maxH = 0;
       for (const r of rows) {
         const b = mapExplorerBox(r);
+        if (collected.has(b.boxId)) {
+          throw new LithosScanError("Overlapping gate history pages from Explorer.", 502);
+        }
         collected.set(b.boxId, b);
         const eff = Math.max(b.settlementHeight, b.creationHeight);
         if (eff > maxH) maxH = eff;
@@ -606,24 +624,18 @@ export class LithosExplorerClient implements LithosHistoricalClient {
       return maxH;
     };
 
-    if (total <= EXPLORER_MAX_PAGE_SIZE || firstPage.items.length < EXPLORER_MAX_PAGE_SIZE) {
+    if (total <= EXPLORER_MAX_PAGE_SIZE) {
       addPage(firstPage.items);
     } else {
       // Probe tail page to detect descending (ErgoScan) vs ascending (api.ergoplatform.com)
       const tailOffset = Math.max(0, total - EXPLORER_MAX_PAGE_SIZE);
-      const tailPage = await this.getJson<ExplorerPage<ExplorerRawBox>>(
-        `${basePath}?offset=${tailOffset}&limit=${EXPLORER_MAX_PAGE_SIZE}`,
-        signal
-      );
-      if (!tailPage || !Array.isArray(tailPage.items)) {
-        throw new LithosScanError("Malformed historical gate tail page from Explorer.", 502);
-      }
+      const tailRows = await readPage(tailOffset, EXPLORER_MAX_PAGE_SIZE);
 
       const headMaxH = firstPage.items.reduce(
         (m, r) => Math.max(m, Number(r.settlementHeight ?? r.creationHeight ?? 0)),
         0
       );
-      const tailMaxH = tailPage.items.reduce(
+      const tailMaxH = tailRows.reduce(
         (m, r) => Math.max(m, Number(r.settlementHeight ?? r.creationHeight ?? 0)),
         0
       );
@@ -633,34 +645,17 @@ export class LithosExplorerClient implements LithosHistoricalClient {
         let pageMax = addPage(firstPage.items);
         let offset = EXPLORER_MAX_PAGE_SIZE;
         while (pageMax >= stopBelow && offset < total) {
-          const page = await this.getJson<ExplorerPage<ExplorerRawBox>>(
-            `${basePath}?offset=${offset}&limit=${EXPLORER_MAX_PAGE_SIZE}`,
-            signal
-          );
-          if (!page || !Array.isArray(page.items)) {
-            throw new LithosScanError("Malformed historical gate page from Explorer.", 502);
-          }
-          if (page.items.length === 0) break;
-          pageMax = addPage(page.items);
-          if (page.items.length < EXPLORER_MAX_PAGE_SIZE) break;
+          pageMax = addPage(await readPage(offset, EXPLORER_MAX_PAGE_SIZE));
           offset += EXPLORER_MAX_PAGE_SIZE;
         }
       } else {
         // Ascending order (newest at end — e.g. api.ergoplatform.com)
-        let pageMax = addPage(tailPage.items);
+        let pageMax = addPage(tailRows);
         let nextEnd = tailOffset;
         while (pageMax >= stopBelow && nextEnd > 0) {
           const nextOffset = Math.max(0, nextEnd - EXPLORER_MAX_PAGE_SIZE);
           const nextLimit = nextEnd - nextOffset;
-          const page = await this.getJson<ExplorerPage<ExplorerRawBox>>(
-            `${basePath}?offset=${nextOffset}&limit=${nextLimit}`,
-            signal
-          );
-          if (!page || !Array.isArray(page.items)) {
-            throw new LithosScanError("Malformed historical gate page from Explorer.", 502);
-          }
-          if (page.items.length === 0) break;
-          pageMax = addPage(page.items);
+          pageMax = addPage(await readPage(nextOffset, nextLimit));
           nextEnd = nextOffset;
         }
       }

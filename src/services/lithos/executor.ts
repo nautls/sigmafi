@@ -15,6 +15,8 @@ import {
   LithosCoinbaseBox
 } from "./claimBuilder";
 import {
+  assertSameLithosTip,
+  LithosChainHeight,
   LithosConflictError,
   LithosInvariantError,
   LithosPinMismatchError,
@@ -27,7 +29,7 @@ import {
   buildLithosJoinTx,
   BuiltLithosJoinTx
 } from "./joinBuilder";
-import { ExclusionEntry, LithosMarketSnapshot } from "./scanner";
+import { assertLithosJoinContext, ExclusionEntry, LithosMarketSnapshot } from "./scanner";
 
 export interface LithosWalletAdapter {
   readonly network: Network;
@@ -45,7 +47,9 @@ export interface LithosExecDeps {
   readonly wallet: LithosWalletAdapter;
   /** Runs a fresh strict pre-flight scan immediately before building & signing. */
   scanFresh(signal?: AbortSignal): Promise<LithosMarketSnapshot>;
-  /** Reads the live tip height from the same source used by `scanFresh` (§8 Step 9). */
+  /** Reads the chain anchor and checks the live mempool when the source supports it. */
+  getJoinTip(snapshot: LithosMarketSnapshot, lenderKeyHash: string, signal?: AbortSignal): Promise<LithosChainHeight>;
+  /** Reads the current height for claims. */
   getLiveHeight(signal?: AbortSignal): Promise<number>;
   /** Optional dry-run check (e.g. Hergmes `broadcast: false`). */
   checkTransaction?(signedTx: SignedTransaction, signal?: AbortSignal): Promise<ZcTxCheckResult>;
@@ -221,51 +225,53 @@ export async function executeLithosJoin(
       maxPermitLit: params.maxPermitLit
     });
 
-    try {
-      // Re-read live height immediately before signing; abort if height moved
-      const liveHeight = await deps.getLiveHeight(params.signal);
-      if (liveHeight !== snapshot.height) {
-        throw new LithosConflictError(
-          `Chain height moved from #${snapshot.height} to #${liveHeight} before signing. Please review the refreshed quote and retry.`
-        );
-      }
+    const getTip = (anchor: LithosMarketSnapshot) => deps.getJoinTip(anchor, lenderInfo.keyHash, params.signal);
+    assertSameLithosTip(snapshot, await getTip(snapshot));
 
-      // Sign with Nautilus v2.0.0-beta.3+ explicit per-input signers
-      const signedTx = await deps.wallet.signTx(built.unsignedTx, {
+    let signedTx: SignedTransaction;
+    try {
+      signedTx = await deps.wallet.signTx(built.unsignedTx, {
         signers: built.signers
       });
-
-      // Verify signed tx preserved exact Input 0 context extension order `0, 2, 64, 65`
-      assertSignedJoinExtensionOrder(signedTx, built.lenderPubKeyHex);
-
-      // Optional dry-run validation via Hergmes before broadcast
-      if (deps.checkTransaction) {
-        const check = await deps.checkTransaction(signedTx, params.signal);
-        if (!check.ok) {
-          throw new LithosConflictError(
-            `Dry-run validation rejected transaction (${check.reason}): ${check.message}`
-          );
-        }
-      }
-
-      let txId: string;
-      try {
-        txId = await deps.wallet.submitTx(signedTx);
-      } catch (submitErr) {
-        if (deps.submitFallback) {
-          txId = await deps.submitFallback(signedTx, params.signal);
-        } else {
-          throw submitErr;
-        }
-      }
-
-      return { txId: txId.toLowerCase(), built, snapshot };
     } catch (err) {
-      if (isUserCancelledError(err)) {
-        throw new LithosRefusalError("Signing cancelled in Nautilus.");
-      }
+      if (isUserCancelledError(err)) throw new LithosRefusalError("Signing cancelled in Nautilus.");
       throw err;
     }
+
+    assertSignedJoinExtensionOrder(signedTx, built.lenderPubKeyHex);
+
+    if (deps.checkTransaction) {
+      const check = await deps.checkTransaction(signedTx, params.signal);
+      if (!check.ok) {
+        throw new LithosConflictError(
+          `Dry-run validation rejected transaction (${check.reason}): ${check.message}`
+        );
+      }
+    }
+
+    let verified = snapshot;
+    async function verifyBeforeBroadcast() {
+      const tip = await getTip(verified);
+      if (tip.height === verified.height && tip.blockId === verified.blockId) return;
+      const fresh = await deps.scanFresh(params.signal);
+      if (!fresh.joinSafe) {
+        throw new LithosConflictError(fresh.joinBlockReason || "Could not revalidate the signed Join.");
+      }
+      assertLithosJoinContext(snapshot, fresh, lenderInfo.keyHash);
+      assertSameLithosTip(fresh, await getTip(fresh));
+      verified = fresh;
+    }
+
+    await verifyBeforeBroadcast();
+    let txId: string;
+    try {
+      txId = await deps.wallet.submitTx(signedTx);
+    } catch (submitErr) {
+      if (!deps.submitFallback) throw submitErr;
+      await verifyBeforeBroadcast();
+      txId = await deps.submitFallback(signedTx, params.signal);
+    }
+    return { txId: txId.toLowerCase(), built, snapshot };
   });
 }
 

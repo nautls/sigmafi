@@ -6,6 +6,7 @@ import { useZcStore } from "./zcStore";
 import { ERG_TOKEN_ID } from "@/constants";
 import {
   assembleLithosMarketFromHergmes,
+  assertLithosJoinContext,
   assertSameLithosTip,
   buildLenderKeyInfoList,
   DEFAULT_LITHOS_EXPLORER_URL,
@@ -19,6 +20,7 @@ import {
   LithosBlockFeeInfo,
   LithosCoinbaseBox,
   LithosCollateralBox,
+  LithosConflictError,
   LithosExplorerClient,
   LithosFeeHistoryReport,
   LithosHergmesStream,
@@ -325,6 +327,30 @@ export const useLithosStore = defineStore("lithos", () => {
     }
     const h = await explorer.fetchHeight(signal);
     return h.height;
+  }
+
+  async function getAuthoritativeJoinTip(
+    reviewed: LithosMarketSnapshot,
+    lenderKeyHash: string,
+    signal?: AbortSignal
+  ) {
+    signal?.throwIfAborted();
+    if (reviewed.sourceMode === "explorer" && sourceMode.value === "explorer") {
+      return explorer.fetchHeight(signal);
+    }
+    if (reviewed.sourceMode !== "hergmes+explorer" || sourceMode.value !== "hergmes") {
+      throw new LithosConflictError("The data source changed during Join. Review the updated quote.");
+    }
+    const state = stream.getState();
+    if (state.phase !== "live" || !state.tip) {
+      throw new LithosScanError("Hergmes disconnected during the Join safety check.");
+    }
+    const tip = { height: state.tip.height, blockId: state.tip.headerId.toLowerCase() };
+    if (tip.height === reviewed.height && tip.blockId === reviewed.blockId) {
+      // The strict history remains valid at this block. Check pending changes separately.
+      assertLithosJoinContext(reviewed, assembleLithosMarketFromHergmes(state), lenderKeyHash);
+    }
+    return tip;
   }
 
   async function checkTransaction(
@@ -738,6 +764,7 @@ export const useLithosStore = defineStore("lithos", () => {
     refreshFeeHistory,
     setFeeHistoryDays,
     scanStrictForJoin,
+    getAuthoritativeJoinTip,
     getAuthoritativeHeight,
     checkTransaction,
     submitFallback,

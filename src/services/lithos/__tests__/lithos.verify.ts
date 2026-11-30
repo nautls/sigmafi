@@ -36,6 +36,7 @@ import {
   affordableBidNano,
   assembleLithosMarketFromHergmes,
   assembleLithosSnapshot,
+  assertLithosJoinContext,
   assertSignedJoinExtensionOrder,
   buildFeeHistoryReport,
   buildLithosClaimTx,
@@ -78,6 +79,7 @@ import {
   LITHOS_VAR64_EMISSION_SCRIPT_HEX,
   LithosCoinbaseBox,
   LithosConflictError,
+  LithosExecDeps,
   LithosExplorerBoxWithBlock,
   LithosExplorerClient,
   LithosHergmesLiveState,
@@ -538,6 +540,40 @@ async function run() {
     }
   });
 
+  await test("Retiring-key history rejects partial or overlapping Explorer pages", async () => {
+    const fetchOriginal = globalThis.fetch;
+    const rows = Array.from({ length: 250 }, (_, i) => ({
+      boxId: makeHexId(10_000 + i),
+      transactionId: makeHexId(20_000 + i),
+      creationHeight: 1_900_100 - i,
+      value: "1000000",
+      ergoTree: LITHOS_GATE_TREE,
+      assets: [{ tokenId: LITHOS_COLLATERAL_TOKEN_ID, amount: 1 }],
+      additionalRegisters: {}
+    }));
+    let defect: "short" | "overlap" | null = null;
+    globalThis.fetch = async (input) => {
+      const url = new URL(String(input));
+      const offset = Number(url.searchParams.get("offset"));
+      const limit = Number(url.searchParams.get("limit"));
+      const items = rows.slice(offset, offset + limit);
+      if (offset === 100 && defect === "short") items.pop();
+      if (offset === 100 && defect === "overlap") items[0] = rows[99];
+      return new Response(JSON.stringify({ total: rows.length, items }));
+    };
+    try {
+      const explorer = new LithosExplorerClient();
+      assert.equal((await explorer.fetchGateHistory(1_899_950)).length, rows.length);
+      for (const invalid of ["short", "overlap"] as const) {
+        defect = invalid;
+        const failure = await explorer.fetchGateHistory(1_899_950).catch((err) => err);
+        assert.ok(failure instanceof LithosScanError, `Reject ${invalid} history before signing`);
+      }
+    } finally {
+      globalThis.fetch = fetchOriginal;
+    }
+  });
+
   await test("6. Scanner fails closed on governance R5 change, incomplete queue, mempool fork, and Explorer lag", () => {
     // 6a. Governance changed config R5
     const badCfg = baseRawState();
@@ -880,6 +916,7 @@ async function run() {
         },
         {
           scanFresh: async () => snap,
+          getJoinTip: async () => snap,
           getLiveHeight: async () => snap.height,
           wallet: mockWallet
         }
@@ -901,6 +938,7 @@ async function run() {
         },
         {
           scanFresh: async () => snap,
+          getJoinTip: async () => snap,
           getLiveHeight: async () => snap.height,
           wallet: mockWallet
         }
@@ -922,7 +960,8 @@ async function run() {
         },
         {
           scanFresh: async () => snap,
-          getLiveHeight: async () => snap.height + 1,
+          getJoinTip: async () => ({ ...snap, height: snap.height + 1 }),
+          getLiveHeight: async () => snap.height,
           wallet: mockWallet
         }
       );
@@ -930,6 +969,124 @@ async function run() {
       threwMove = err instanceof LithosConflictError;
     }
     assert.ok(threwMove, "Executor must abort on pre-sign height drift");
+
+    const params = {
+      acknowledgeNoWithdrawal: true,
+      acknowledgeNotLithosClientWallet: true,
+      lenderAddress: kFree2.address,
+      priorityFeeNanoErg: 0n
+    };
+    const deps = { wallet: mockWallet, scanFresh: async () => snap,
+      getJoinTip: async () => snap, getLiveHeight: async () => snap.height };
+    const preview = await executeLithosJoin(params, {
+      ...deps,
+      scanFresh: async () => ({ ...snap, joinSafe: false })
+    }).catch((err) => err);
+    assert.ok(preview instanceof LithosConflictError || preview instanceof LithosRefusalError);
+    const retired = await executeLithosJoin({ ...params, lenderAddress: kRetiredRecent.address }, deps)
+      .catch((err) => err);
+    assert.ok(retired instanceof LithosRefusalError, "Spent recent PoS excludes the lender before signing");
+    const moved = await executeLithosJoin(params, {
+      ...deps,
+      getJoinTip: async () => ({ ...snap, blockId: makeHexId(9999) })
+    }).catch((err) => err);
+    assert.ok(moved instanceof LithosTipChangedError, "Refuse a reorg at the same height before signing");
+
+    const successor = {
+      ...snap,
+      tipEmission: { ...snap.tipEmission, box: { ...snap.tipEmission.box, boxId: makeHexId(9900) } }
+    };
+    assert.throws(() => assertLithosJoinContext(snap, successor, kFree2.keyHash), LithosConflictError);
+
+    let signCount = 0;
+    let broadcastCount = 0;
+    const signFixture: LithosExecDeps["wallet"]["signTx"] = async (unsigned) => {
+      signCount++;
+      return {
+        id: makeHexId(9998),
+        dataInputs: unsigned.dataInputs,
+        inputs: unsigned.inputs.map((input) => ({
+          boxId: input.boxId,
+          spendingProof: { proofBytes: "", extension: input.extension }
+        })),
+        outputs: []
+      };
+    };
+    const wallet = {
+      ...mockWallet,
+      signTx: signFixture,
+      submitTx: async () => { broadcastCount++; return makeHexId(9998); }
+    };
+    const changedRaw = baseRawState();
+    changedRaw.blockId = makeHexId(9997);
+    changedRaw.historicalGateBoxes.push(makePosBox({
+      boxId: makeHexId(9996), keyHash: kFree2.keyHash, height: changedRaw.height
+    }));
+    const changed = assembleLithosSnapshot(changedRaw);
+    const reusedAfterSigning = await executeLithosJoin(params, {
+      ...deps,
+      wallet,
+      scanFresh: async () => signCount === 0 ? snap : changed,
+      getJoinTip: async () => signCount === 0 ? snap : changed
+    }).catch((err) => err);
+    assert.ok(reusedAfterSigning instanceof LithosRefusalError, "Recheck spent PoS on a fork seen after wallet signing");
+    assert.equal(broadcastCount, 0);
+
+    const advancedRaw = baseRawState();
+    advancedRaw.height++;
+    advancedRaw.explorerHeight++;
+    advancedRaw.blockId = makeHexId(9995);
+    const advanced = assembleLithosSnapshot(advancedRaw);
+    signCount = 0;
+    const stillSafe = await executeLithosJoin(params, {
+      ...deps,
+      wallet,
+      scanFresh: async () => signCount === 0 ? snap : advanced,
+      getJoinTip: async () => signCount === 0 ? snap : advanced
+    });
+    assert.equal(stillSafe.txId, makeHexId(9998));
+    assert.equal(broadcastCount, 1, "Broadcast after a safe extension with unchanged Join inputs");
+
+    const occupied = { ...snap, excludedKeys: new Map(snap.excludedKeys) };
+    occupied.excludedKeys.set(kFree2.keyHash, {
+      keyHash: kFree2.keyHash, reason: "mempool_queue", detail: "The first Join is pending"
+    });
+    let markPromptStarted!: () => void;
+    let releasePrompt!: () => void;
+    const promptStarted = new Promise<void>((resolve) => { markPromptStarted = resolve; });
+    const promptRelease = new Promise<void>((resolve) => { releasePrompt = resolve; });
+    let scans = 0;
+    broadcastCount = 0;
+    const overlapDeps = {
+      ...deps,
+      scanFresh: async () => {
+        scans++;
+        return broadcastCount === 0 ? snap : occupied;
+      },
+      wallet: {
+        ...wallet,
+        async signTx(unsigned: Parameters<typeof signFixture>[0]) {
+          markPromptStarted();
+          await promptRelease;
+          return signFixture(unsigned);
+        }
+      }
+    };
+    const first = executeLithosJoin(params, overlapDeps);
+    await Promise.race([
+      promptStarted,
+      first.then(() => { throw new Error("Expected a blocked wallet prompt"); })
+    ]);
+    const second = executeLithosJoin(params, overlapDeps).catch((err) => err);
+    try {
+      await Promise.resolve();
+      assert.equal(scans, 1, "Overlapping Join requests wait for the current wallet prompt and submission");
+    } finally {
+      releasePrompt();
+    }
+    await first;
+    assert.ok(await second instanceof LithosRefusalError, "The second Join checks fresh state and refuses reuse");
+    assert.equal(broadcastCount, 1);
   });
 
   await test("10. Fee-book, clearance, bid heatmap, path APRs, and daily settlement/tx-fee analytics", () => {
