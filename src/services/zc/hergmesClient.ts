@@ -39,7 +39,7 @@ import {
 } from "./explorerClient";
 import { getNetworkType } from "@/utils/otherUtils";
 
-export const DEFAULT_MAINNET_HERGMES_URL = "https://hergmes.nautiluswallet.com";
+export const DEFAULT_MAINNET_HERGMES_URL = "https://ergo-relay.nautiluswallet.com";
 export const DEFAULT_HERGMES_DEBOUNCE_MS = 200;
 
 const REQUEST_TIMEOUT_MS = 15_000;
