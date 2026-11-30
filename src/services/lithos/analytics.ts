@@ -5,6 +5,7 @@
  * Zero Vue, Pinia, or DOM imports — independently testable with `tsx` / Node.
  * All ERG math stays in `bigint` nanoERG until final chart projection.
  */
+import { type LithosBidFlow, lithosFinderBidTick } from "./bidSimulation";
 import type {
   LithosBlockFeeInfo,
   LithosExplorerBoxWithBlock,
@@ -558,12 +559,14 @@ export interface LithosFeeHistoryReport {
   readonly totalLithosBlocks: number;
   readonly recentLithosBlocks: number;
   readonly recentRetirementProofs: readonly LithosProofOfSpendBox[];
+  readonly bidFlow: LithosBidFlow;
   readonly matchedPriorityBlocks: number;
   readonly totalSettledPriorityNano: bigint;
   readonly avgSettledPriorityNano: bigint | null;
   readonly txFeeSampledBlocks: number;
   readonly txFeeTotalSampledNano: bigint;
   readonly avgTxFeeNano: bigint | null;
+  readonly recentWeekAvgTxFeeNano: bigint | null;
   readonly medianDailyTxFeeNano: bigint | null;
   readonly busiestDailyTxFeeNano: bigint | null;
   readonly busiestDayKey: string | null;
@@ -631,6 +634,7 @@ export function buildFeeHistoryReport(params: {
   readonly records: readonly LithosSettledBlockRecord[];
   readonly recentLithosBlocks?: number;
   readonly recentRetirementProofs?: readonly LithosProofOfSpendBox[];
+  readonly bidFlow?: LithosBidFlow;
   readonly feeHistorySampleIds?: ReadonlySet<string>;
   readonly txFeesLoading: boolean;
   readonly txFeesComplete: boolean;
@@ -644,6 +648,7 @@ export function buildFeeHistoryReport(params: {
       r.height > tipHeight - LITHOS_SETTLED_BID_WINDOW_DAYS * LITHOS_BLOCKS_PER_DAY && r.height <= tipHeight
     ).length,
     recentRetirementProofs = [],
+    bidFlow = { blocksLastSixHours: 0, blocksLastDay: 0, blocksLastWeek: recentLithosBlocks, joinsLastWeek: [] },
     feeHistorySampleIds,
     txFeesLoading,
     txFeesComplete
@@ -665,6 +670,9 @@ export function buildFeeHistoryReport(params: {
   let totalSettledPriorityNano = 0n;
   let txFeeSampledBlocks = 0;
   let txFeeTotalSampledNano = 0n;
+  let recentFeeSamples = 0;
+  let recentFeeSumNano = 0n;
+  const recentCutoff = tipHeight - LITHOS_SETTLED_BID_WINDOW_DAYS * LITHOS_BLOCKS_PER_DAY;
   let bidSelectionCount = 0;
   let bidSelectionPrioritySum = 0n;
   let clearanceSelectionCount = 0;
@@ -705,6 +713,10 @@ export function buildFeeHistoryReport(params: {
       agg.txFeeSumNano += r.txFeeNano;
       txFeeSampledBlocks += 1;
       txFeeTotalSampledNano += r.txFeeNano;
+      if (r.height > recentCutoff && r.height <= tipHeight) {
+        recentFeeSamples++;
+        recentFeeSumNano += r.txFeeNano;
+      }
     }
   }
 
@@ -766,12 +778,14 @@ export function buildFeeHistoryReport(params: {
     totalLithosBlocks,
     recentLithosBlocks,
     recentRetirementProofs,
+    bidFlow,
     matchedPriorityBlocks: totalLithosBlocks,
     totalSettledPriorityNano,
     avgSettledPriorityNano,
     txFeeSampledBlocks,
     txFeeTotalSampledNano,
     avgTxFeeNano,
+    recentWeekAvgTxFeeNano: recentFeeSamples ? recentFeeSumNano / BigInt(recentFeeSamples) : null,
     medianDailyTxFeeNano,
     busiestDailyTxFeeNano,
     busiestDayKey,
@@ -883,11 +897,16 @@ export async function loadLithosFeeHistory(params: {
     })
   ]);
 
+  const recentCutoff = tip.height - LITHOS_SETTLED_BID_WINDOW_DAYS * LITHOS_BLOCKS_PER_DAY;
+  const joinsLastWeek: number[] = [];
   const queuesByActivation = new Map<string, LithosQueueBox>();
   for (const { box } of gateBoxes) {
-    if (!box.spentTransactionId || !isQueueBox(box)) continue;
+    if (!isQueueBox(box)) continue;
     try {
-      queuesByActivation.set(box.spentTransactionId, decodeQueueBox(box));
+      const queue = decodeQueueBox(box);
+      const height = box.settlementHeight || box.creationHeight;
+      if (height > recentCutoff && height <= tip.height) joinsLastWeek.push(lithosFinderBidTick(queue.finderShare));
+      if (box.spentTransactionId) queuesByActivation.set(box.spentTransactionId, queue);
     } catch {
       // Ignore malformed historical queue boxes.
     }
@@ -911,10 +930,11 @@ export async function loadLithosFeeHistory(params: {
   // Match Proof-of-Spend boxes within the requested block window
   const rawRecords: LithosSettledBlockRecord[] = [];
   const seenPosTx = new Set<string>();
-  const recentCutoff = tip.height - LITHOS_SETTLED_BID_WINDOW_DAYS * LITHOS_BLOCKS_PER_DAY;
   const retirementCutoff = tip.height - LITHOS_RETIRING_HOLD_BLOCKS;
   const recentRetirementProofs: LithosProofOfSpendBox[] = [];
   let recentLithosBlocks = 0;
+  let blocksLastDay = 0;
+  let blocksLastSixHours = 0;
 
   for (const entry of gateBoxes as readonly LithosExplorerBoxWithBlock[]) {
     if (!isProofOfSpendBox(entry.box)) continue;
@@ -928,6 +948,8 @@ export async function loadLithosFeeHistory(params: {
     if (pos.minedHeight < minHeight || pos.minedHeight > tip.height) continue;
     seenPosTx.add(entry.box.transactionId);
     if (pos.minedHeight > recentCutoff) recentLithosBlocks++;
+    if (pos.minedHeight > tip.height - LITHOS_BLOCKS_PER_DAY) blocksLastDay++;
+    if (pos.minedHeight > tip.height - LITHOS_BLOCKS_PER_DAY / 4) blocksLastSixHours++;
     if (pos.minedHeight >= retirementCutoff) recentRetirementProofs.push(pos);
 
     const matched = spentByTxId.get(entry.box.transactionId);
@@ -964,6 +986,7 @@ export async function loadLithosFeeHistory(params: {
   }
 
   rawRecords.sort((a, b) => a.height - b.height);
+  const bidFlow = { blocksLastSixHours, blocksLastDay, blocksLastWeek: recentLithosBlocks, joinsLastWeek };
 
   const perDayCap = windowDays === 7 ? 8 : windowDays === 14 ? 5 : 3;
   const maxTotal = windowDays === 7 ? 56 : windowDays === 14 ? 70 : 90;
@@ -978,6 +1001,7 @@ export async function loadLithosFeeHistory(params: {
     records: rawRecords,
     recentLithosBlocks,
     recentRetirementProofs,
+    bidFlow,
     feeHistorySampleIds,
     txFeesLoading: rawRecords.length > 0,
     txFeesComplete: rawRecords.length === 0
@@ -1062,6 +1086,7 @@ export async function loadLithosFeeHistory(params: {
     records: enriched,
     recentLithosBlocks,
     recentRetirementProofs,
+    bidFlow,
     feeHistorySampleIds,
     txFeesLoading: false,
     txFeesComplete: !rateLimitError

@@ -31,6 +31,7 @@ import { blake2b256, hex } from "@fleet-sdk/crypto";
 import { SByte, SColl, SInt, SLong } from "@fleet-sdk/serializer";
 import type { ChainBox } from "../../zc/boxes";
 import { indexWalletAddresses } from "../../zc/tx/funding";
+import { type LithosBidBook, recommendLithosBid, simulateLithosBids } from "../bidSimulation";
 import {
   affordableBidNano,
   assembleLithosMarketFromHergmes,
@@ -1039,6 +1040,7 @@ async function run() {
     assert.equal(report.buckets.length, 2, "Empty day 2 must not be zero-filled");
     assert.equal(report.avgSettledPriorityNano, 50_000_000n);
     assert.equal(report.avgTxFeeNano, 20_000_000n);
+    assert.equal(report.recentWeekAvgTxFeeNano, 20_000_000n);
     assert.equal(report.medianDailyTxFeeNano, 22_500_000n);
     assert.equal(report.busiestDayKey, "2026-05-03");
     assert.equal(report.avgNetPerBlockNano, 55_000_000n); // 85m + 20m - 50m
@@ -1114,6 +1116,47 @@ async function run() {
     const clearedBidApr = (-0.002 / 3.001) * ((365 * 720) / 8_720) * 100;
     const medianApr = report.recentSettledBids.medianAprPct;
     assert.ok(medianApr !== null && Math.abs(medianApr - (bidApr + clearedBidApr) / 2) < 1e-9);
+  });
+
+  await test("Bid simulator respects FIFO activation, eligible ties, clearance, and economic limits", () => {
+    const height = 1_920_000;
+    const book: LithosBidBook = {
+      height,
+      blocksPerDay: 720,
+      joinsPerDay: 0,
+      futureBidTicks: [],
+      queue: [],
+      active: [],
+      retirements: []
+    };
+    const floor = recommendLithosBid(book, 0n, true, { seed: 5 });
+    assert.equal(floor?.bidNano, 0n, "Paying cannot improve the cycle with a free slot and no competition");
+    assert.equal(floor?.medianSettleBlocks, 2, "A new collateral position must activate before selection");
+
+    const clearance = simulateLithosBids({
+      ...book,
+      active: [
+        { key: "overdue-1", bidTick: 0, height: height - 7_201 },
+        { key: "overdue-2", bidTick: 0, height: height - 7_200 }
+      ]
+    }, [0, 85], { seed: 5 });
+    assert.equal(clearance[0].medianSettleBlocks, 3);
+    assert.equal(clearance[1].medianSettleBlocks, 3, "A high bid cannot jump ahead of overdue boxes");
+
+    const crowded = {
+      ...book,
+      active: Array.from({ length: 100 }, (_, i) => ({ key: `live-${i}`, bidTick: 50, height })),
+      queue: [{ key: "queued-ahead", bidTick: 50 }]
+    };
+    const bids = simulateLithosBids(crowded, [50, 51], { seed: 13, activationDelay: 2 });
+    assert.equal(bids[1].medianSettleBlocks, 5, "A higher bid still waits for the older queued position");
+    assert.ok((bids[0].medianSettleBlocks ?? Infinity) > 5, "Matching a crowded bid step leaves a lottery");
+    assert.equal(recommendLithosBid({ ...crowded, blocksPerDay: 8 }, 0n, true, { seed: 13 })?.bidNano, 51_000_000n);
+
+    const unaffordable = { ...crowded, active: crowded.active.map((box) => ({ ...box, bidTick: 100 })),
+      queue: [{ key: "queued-ahead", bidTick: 100 }] };
+    assert.equal(recommendLithosBid(unaffordable, 0n, true, { seed: 13 })?.bidNano, 0n);
+    assert.equal(recommendLithosBid({ ...book, blocksPerDay: 0 }, 0n, false), null);
   });
 
   const nodeProc = (
