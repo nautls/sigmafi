@@ -66,6 +66,7 @@ import {
   LITHOS_EMISSION_BOX_VALUE,
   LITHOS_EMISSION_NFT,
   LITHOS_ENFORCER_SCRIPT_HASH,
+  LITHOS_GATE_ADDRESS,
   LITHOS_GATE_TREE,
   LITHOS_GUARD_TREE,
   LITHOS_LIT_TOKEN_ID,
@@ -75,6 +76,7 @@ import {
   LITHOS_VAR64_EMISSION_SCRIPT_HEX,
   LithosCoinbaseBox,
   LithosConflictError,
+  LithosExplorerBoxWithBlock,
   LithosExplorerClient,
   LithosHergmesStream,
   LithosInvariantError,
@@ -947,9 +949,74 @@ async function run() {
     assert.equal(report.avgNetPerBlockNano, 55_000_000n); // 85m + 20m - 50m
     assert.equal(report.bidSelectionCount, 2);
     assert.equal(report.clearanceSelectionCount, 1);
+    assert.equal(report.recentSettledBids.medianBidNano, null);
+    assert.equal(report.recentSettledBids.medianAprPct, null);
 
     const sampled = selectStratifiedBlockSamples(records, 1, 10);
     assert.equal(sampled.length, 2, "Stratified sampler picks 1 per active UTC day");
+  });
+
+  await test("11. Recent settled bid medians use the original queue entry and the full cycle", async () => {
+    const explorer = new LithosExplorerClient();
+    const tipHeight = 1_925_000;
+    const tipTimestampMs = Date.UTC(2026, 4, 30, 12);
+    const gate: LithosExplorerBoxWithBlock[] = [];
+    const collateral: LithosExplorerBoxWithBlock[] = [];
+    const blockFees = new Map<string, { height: number; feeNano: bigint }>();
+
+    // The floor position gained dust at activation. It still paid zero to bid.
+    const positions = [
+      { fee: 3_000_000n, age: 500, wait: 720, ago: 10, permitLit: 1n, blockFee: 8_000_000n },
+      { fee: 85_000_000n, age: 7_500, wait: 8_000, ago: 11, permitLit: 0n, blockFee: 0n },
+      { fee: 0n, age: 100, wait: 110, ago: 12, permitLit: 1n, blockFee: 1_000_000n },
+      { fee: 84_000_000n, age: 100, wait: 120, ago: 5_040, permitLit: 1n, blockFee: 1_000_000n },
+      { fee: 2_000_000n, age: 100, wait: 120, ago: 13, permitLit: 1n, blockFee: null }
+    ];
+    positions.forEach(({ fee, age, wait, ago, permitLit, blockFee }, i) => {
+      const height = tipHeight - ago;
+      const blockId = makeHexId(810 + i);
+      const activationTxId = makeHexId(820 + i);
+      const blockTxId = makeHexId(830 + i);
+      const queue = makeQueueBox({
+        boxId: makeHexId(840 + i), pkHex: kActive.pkHex, position: BigInt(i), priorityFee: fee, permitLit
+      });
+      const active = makeCollateralBox({ boxId: makeHexId(850 + i), pkHex: kActive.pkHex, height: height - age });
+      const pos = makePosBox({ boxId: makeHexId(860 + i), keyHash: kActive.keyHash, height });
+      gate.push(
+        { blockId: "", box: { ...queue, spentTransactionId: activationTxId, settlementHeight: height - wait } },
+        { blockId, box: { ...pos, transactionId: blockTxId } }
+      );
+      collateral.push({
+        blockId: "",
+        box: { ...active, transactionId: activationTxId, spentTransactionId: blockTxId, value: queue.value + 1_000_000n }
+      });
+      if (blockFee !== null) blockFees.set(blockId, { height, feeNano: blockFee });
+    });
+
+    explorer.fetchTipBlockSummary = async () => ({ height: tipHeight, timestampMs: tipTimestampMs, blockId: makeHexId(800) });
+    explorer.fetchRecentAddressBoxesWithBlock = async (address) => address === LITHOS_GATE_ADDRESS ? gate : collateral;
+    explorer.fetchBlockFeeInfo = async (blockId) => {
+      const info = blockFees.get(blockId);
+      return info ? { ...info, blockId, timestampMs: tipTimestampMs - (tipHeight - info.height) * 120_000 } : null;
+    };
+
+    const bidAprs: (number | null)[] = [];
+    const report = await loadLithosFeeHistory({
+      explorer,
+      windowDays: 14,
+      blockFeeCache: new Map(),
+      onUpdate({ recentSettledBids }) {
+        assert.equal(recentSettledBids.medianBidNano, 3_000_000n);
+        bidAprs.push(recentSettledBids.medianAprPct);
+      }
+    });
+    assert.equal(bidAprs[0], null, "The bid preset is available before block fees");
+    assert.equal(report.recentSettledBids.bidCount, 3, "Include only positive bids inside the last 5,040 blocks");
+    assert.equal(report.recentSettledBids.aprSampleCount, 2, "An unavailable fee is different from zero fees");
+    const bidApr = (0.089 / 2.919) * (365 / 2) * 100;
+    const clearedBidApr = (-0.002 / 3.001) * ((365 * 720) / 8_720) * 100;
+    const medianApr = report.recentSettledBids.medianAprPct;
+    assert.ok(medianApr !== null && Math.abs(medianApr - (bidApr + clearedBidApr) / 2) < 1e-9);
   });
 
   const nodeProc = (
@@ -959,7 +1026,7 @@ async function run() {
   ).process;
 
   if (nodeProc?.env?.LIVE_SCAN === "1") {
-    await test("11. Live Mainnet Hergmes + Explorer scan & 7d settlement/tx-fee history", async () => {
+    await test("12. Live Mainnet Hergmes + Explorer scan & 7d settlement/tx-fee history", async () => {
       const stream = new LithosHergmesStream();
       const explorer = new LithosExplorerClient(DEFAULT_LITHOS_EXPLORER_URL);
       try {

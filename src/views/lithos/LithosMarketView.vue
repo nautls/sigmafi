@@ -19,13 +19,12 @@ import LithosRevenuePanel from "./components/LithosRevenuePanel.vue";
 import { DISABLE_LITHOS_TX_SIGNING } from "@/constants";
 import {
   computeClearanceEconomics,
-  computeHighestBidEconomics,
   computePositionEconomics,
   computePriorityFeeBreakdown,
   computeSteppedPermits,
-  LITHOS_BID_STEP_NANO,
   LITHOS_JOIN_TX_FEE,
   LITHOS_PRINCIPAL_FLOOR,
+  LITHOS_SETTLED_BID_WINDOW_DAYS,
   pickFreeWalletKeys
 } from "@/services/lithos";
 import {
@@ -120,32 +119,13 @@ const bestQueuedBidNano = computed<bigint>(() => {
   return max;
 });
 
-const bestQueuedBidErgStr = computed<string>(() => {
-  const n = bestQueuedBidNano.value;
-  const whole = n / 1_000_000_000n;
-  const frac = (n % 1_000_000_000n).toString().padStart(9, "0").replace(/0+$/, "");
-  return frac ? `${whole.toString()}.${frac}` : whole.toString();
-});
-
 const avgTxFeeNano = computed<bigint | null>(
   () => lithos.feeHistory?.avgTxFeeNano ?? null
 );
 
-/** Stat Card 1: APR + cycle for highest bids (matching the highest queued bid, or 0.001 ERG floor step). */
-const highestBidNanoForApr = computed<bigint>(() =>
-  bestQueuedBidNano.value > 0n ? bestQueuedBidNano.value : LITHOS_BID_STEP_NANO
-);
-
-const highestBidEconomics = computed(() => {
-  if (!snap.value) return null;
-  return computeHighestBidEconomics({
-    bidNano: highestBidNanoForApr.value,
-    permitLit: snap.value.nextPermitLit,
-    backlogAtJoin: snap.value.tipEmission.backlog,
-    blocksPerDay: snap.value.measuredBlocksPerDay,
-    avgTxFeeNano: avgTxFeeNano.value
-  });
-});
+const recentSettledBids = computed(() => lithos.feeHistory?.recentSettledBids);
+const medianBidNano = computed(() => recentSettledBids.value?.medianBidNano ?? null);
+const medianBidApr = computed(() => recentSettledBids.value?.medianAprPct ?? null);
 
 /** Stat Card 2: APR + cycle for clearance boxes (`0 ERG` floor, cleared at 7,200 blocks). */
 const clearanceEconomics = computed(() => {
@@ -187,6 +167,12 @@ function fmtErg(nano: bigint, maxDec = 4): string {
 
 function fmtLit(raw: bigint): string {
   return formatNumber(Number(raw) / 1e9, 2, 0);
+}
+
+function bidInputValue(nano: bigint): string {
+  const whole = nano / 1_000_000_000n;
+  const fraction = (nano % 1_000_000_000n).toString().padStart(9, "0").replace(/0+$/, "");
+  return fraction ? `${whole}.${fraction}` : whole.toString();
 }
 
 function setPriorityPreset(val: string) {
@@ -365,43 +351,44 @@ function switchSource(mode: LithosSourceMode) {
 
     <!-- Market KPI Strip -->
     <section class="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
-      <!-- 1. Highest Bid APR + Cycle -->
+      <!-- 1. Recent Bid APR -->
       <div
         class="sf-terminal-plate rounded-2xl px-4 py-3"
-        :title="
-          highestBidEconomics?.includesTxFees
-            ? 'Annualised ERG return for bidding Bid to be first (includes 7d average block tx fees)'
-            : 'Annualised ERG return for bidding Bid to be first (before block tx fees)'
-        "
+        title="Median annualised ERG return on settled positions that paid a priority fee. Uses measured block fees, standard join and claim fees, and time from queue entry through coinbase unlock."
       >
         <div class="sf-mono text-[10px] font-semibold uppercase tracking-[0.11em] text-[color:var(--sf-muted)]">
-          Highest Bid APR
+          Recent Bid APR ({{ LITHOS_SETTLED_BID_WINDOW_DAYS }}d)
         </div>
         <div
           class="sf-mono mt-1 text-[20px] font-bold"
           :class="
-            highestBidEconomics?.aprPct == null
+            medianBidApr === null
               ? 'text-[color:var(--sf-ink)]'
-              : highestBidEconomics.aprPct >= 0
+              : medianBidApr >= 0
                 ? 'text-[color:var(--sf-bid)]'
                 : 'text-[color:var(--sf-ask)]'
           "
         >
-          <template v-if="highestBidEconomics?.aprPct != null">
-            {{ formatNumber(highestBidEconomics.aprPct, 1, 1) }}%
-          </template>
-          <template v-else-if="snap">N/A</template>
+          <template v-if="medianBidApr !== null">{{ formatNumber(medianBidApr, 1, 1) }}%</template>
           <template v-else>—</template>
         </div>
         <div class="sf-mono mt-0.5 text-[11px] text-[color:var(--sf-muted)]">
-          <template v-if="highestBidEconomics?.cycleDays != null">
-            ~{{ formatNumber(highestBidEconomics.cycleDays, 1, 1) }}d cycle ·
-            {{ fmtErg(highestBidEconomics.bidNano, 4) }} ERG{{
-              highestBidEconomics.includesTxFees ? " (incl. fees)" : " + fees"
-            }}
+          <template v-if="medianBidNano !== null && recentSettledBids">
+            {{ bidInputValue(medianBidNano) }} ERG median bid
+            <span
+              v-if="recentSettledBids.aprSampleCount > 0"
+              class="block"
+              :title="`${recentSettledBids.aprSampleCount} of ${recentSettledBids.bidCount} settled bids had measured block fees`"
+            >
+              {{ recentSettledBids.aprSampleCount }} APR {{ recentSettledBids.aprSampleCount === 1 ? "sample" : "samples" }}
+            </span>
+            <span v-else class="block">
+              {{ lithos.feeHistoryLoading ? "Loading block fees…" : "Block fees unavailable" }}
+            </span>
           </template>
-          <template v-else-if="snap">Wait unmeasurable (0 blocks)</template>
-          <template v-else>Loading...</template>
+          <template v-else-if="lithos.feeHistoryLoading">Loading…</template>
+          <template v-else-if="lithos.feeHistoryError">Bid history unavailable</template>
+          <template v-else>No settled bid samples</template>
         </div>
       </div>
 
@@ -794,21 +781,40 @@ function switchSource(mode: LithosSourceMode) {
                       : 'border-[color:var(--sf-line-cobalt)] bg-[color:var(--sf-cobalt-soft)] text-[color:var(--sf-cobalt)] hover:brightness-110'
                   "
                   :title="`Set to highest queued bid (${fmtErg(bestQueuedBidNano, 4)} ERG)`"
-                  @click="setPriorityPreset(bestQueuedBidErgStr)"
+                  @click="setPriorityPreset(bidInputValue(bestQueuedBidNano))"
                 >
                   Best Bid
+                </button>
+                <button
+                  type="button"
+                  class="sf-mono rounded-md border px-1.5 py-0.5 text-[10px] font-semibold transition-colors disabled:opacity-50"
+                  :class="
+                    medianBidNano !== null && priorityFeeNanoErg === medianBidNano
+                      ? 'border-[color:var(--sf-line-cobalt)] bg-[color:var(--sf-cobalt)] text-white'
+                      : 'border-[color:var(--sf-line-cobalt)] bg-[color:var(--sf-cobalt-soft)] text-[color:var(--sf-cobalt)] enabled:hover:brightness-110'
+                  "
+                  :disabled="medianBidNano === null"
+                  :title="
+                    medianBidNano === null
+                      ? 'Median settled bid unavailable'
+                      : `Set to the ${LITHOS_SETTLED_BID_WINDOW_DAYS}d median settled bid (${bidInputValue(medianBidNano)} ERG)`
+                  "
+                  @click="medianBidNano !== null && setPriorityPreset(bidInputValue(medianBidNano))"
+                >
+                  Median Bid
                 </button>
               </div>
             </div>
             <div class="sf-input-well flex items-center justify-between rounded-xl px-3 py-2">
               <input
                 id="lithos-priority-fee"
-                v-model="priorityFeeErgInput"
+                :value="priorityFeeErgInput"
                 type="number"
                 min="0"
-                step="0.001"
+                step="any"
                 placeholder="0"
                 class="sf-mono w-full bg-transparent text-[13.5px] font-semibold text-[color:var(--sf-ink)] outline-none"
+                @input="priorityFeeErgInput = ($event.target as HTMLInputElement).value"
               />
               <span class="sf-mono ml-2 text-[11px] font-semibold text-[color:var(--sf-muted)]">
                 ERG
