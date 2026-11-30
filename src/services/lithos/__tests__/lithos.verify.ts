@@ -31,9 +31,12 @@ import { blake2b256, hex } from "@fleet-sdk/crypto";
 import { SByte, SColl, SInt, SLong } from "@fleet-sdk/serializer";
 import type { ChainBox } from "../../zc/boxes";
 import { indexWalletAddresses } from "../../zc/tx/funding";
+import { estimateLithosBid, type LithosBidBook, recommendLithosBid, simulateLithosBids } from "../bidSimulation";
 import {
   affordableBidNano,
+  assembleLithosMarketFromHergmes,
   assembleLithosSnapshot,
+  assertLithosJoinContext,
   assertSignedJoinExtensionOrder,
   buildFeeHistoryReport,
   buildLithosClaimTx,
@@ -66,6 +69,7 @@ import {
   LITHOS_EMISSION_BOX_VALUE,
   LITHOS_EMISSION_NFT,
   LITHOS_ENFORCER_SCRIPT_HASH,
+  LITHOS_GATE_ADDRESS,
   LITHOS_GATE_TREE,
   LITHOS_GUARD_TREE,
   LITHOS_LIT_TOKEN_ID,
@@ -75,11 +79,16 @@ import {
   LITHOS_VAR64_EMISSION_SCRIPT_HEX,
   LithosCoinbaseBox,
   LithosConflictError,
+  LithosExecDeps,
+  LithosExplorerBoxWithBlock,
   LithosExplorerClient,
+  LithosHergmesLiveState,
   LithosHergmesStream,
   LithosInvariantError,
   LithosMempoolTx,
   LithosRefusalError,
+  LithosScanError,
+  LithosTipChangedError,
   loadLithosFeeHistory,
   medianBigInt,
   minerRewardAddressFromPubKey,
@@ -87,6 +96,8 @@ import {
   p2pkAddressFromPubKey,
   parseBigIntSafeJson,
   pickFreeWalletKeys,
+  scanLithosMarketViaExplorer,
+  scanLithosViaExplorerOnly,
   scanLithosViaHergmesAndExplorer,
   selectStratifiedBlockSamples,
   verifyPinnedConstants
@@ -440,6 +451,129 @@ async function run() {
     assert.ok(snap.measuredBlocksPerDay !== null && snap.measuredBlocksPerDay > 0);
   });
 
+  await test("Explorer browsing skips history while Join reads it under one tip bracket", async () => {
+    const raw = baseRawState();
+    const explorer = new LithosExplorerClient();
+    let tipReads = 0;
+    let historyReads = 0;
+    let afterBlockId = raw.blockId;
+    explorer.fetchHeight = async () => ({
+      height: raw.height,
+      blockId: tipReads++ % 2 === 0 ? raw.blockId : afterBlockId
+    });
+    const unspent = new Map([
+      [LITHOS_EMISSION_NFT, raw.confirmedGuardBoxes],
+      [LITHOS_CONFIG_NFT, raw.confirmedConfigBoxes],
+      [LITHOS_QUEUE_TOKEN_ID, [raw.confirmedGateBoxes[0]]],
+      [LITHOS_COLLATERAL_TOKEN_ID, [...raw.confirmedCollateralBoxes, raw.confirmedGateBoxes[1]]]
+    ]);
+    explorer.fetchUnspentByTokenIdExhaustive = async (tokenId) => unspent.get(tokenId) ?? [];
+    explorer.fetchGuardMempoolTxs = async () => [];
+    explorer.fetchGateHistory = async () => {
+      historyReads++;
+      return raw.historicalGateBoxes;
+    };
+
+    const market = await scanLithosMarketViaExplorer(explorer);
+    assert.equal(tipReads, 2);
+    assert.equal(historyReads, 0);
+    assert.equal(market.completenessOk, true);
+    assert.equal(market.joinSafe, false, "A browse snapshot cannot authorize a Join");
+
+    const strictOptions = { strictJoinSafety: true, rateWindowBlocks: 60 };
+    const signing = await scanLithosViaExplorerOnly(explorer, strictOptions);
+    assert.equal(tipReads, 4, "The strict Explorer scan uses a single tip bracket");
+    assert.equal(historyReads, 1);
+    assert.equal(signing.joinSafe, true);
+    assert.ok(signing.excludedKeys.has(kRetiredRecent.keyHash), "Include recently spent PoS boxes");
+
+    afterBlockId = makeHexId(1_001);
+    const failure = await scanLithosViaExplorerOnly(explorer, strictOptions).catch((error) => error);
+    assert.ok(failure instanceof LithosTipChangedError, "Reject a same-height reorg before signing");
+  });
+
+  await test("Hergmes book remains browseable without history while strict Join requires the same chain tip", async () => {
+    const raw = baseRawState();
+    const state: LithosHergmesLiveState = {
+      phase: "live",
+      tip: { height: raw.height, headerId: raw.blockId },
+      error: null,
+      guardConfirmed: raw.confirmedGuardBoxes,
+      gateConfirmed: raw.confirmedGateBoxes,
+      collateralConfirmed: raw.confirmedCollateralBoxes,
+      configConfirmed: raw.confirmedConfigBoxes,
+      guardPending: [],
+      gatePending: [],
+      collateralPending: []
+    };
+    const market = assembleLithosMarketFromHergmes(state);
+    assert.equal(market.completenessOk, true);
+    assert.equal(market.joinSafe, false);
+    assert.equal(market.measuredBlocksPerDay, null);
+
+    const explorer = new LithosExplorerClient();
+    const history = { height: raw.height, blockId: raw.blockId, boxes: raw.historicalGateBoxes };
+    explorer.fetchRecentGateBoxes = async () => history;
+    const strictOptions = { strictJoinSafety: true, rateWindowBlocks: 60 };
+    const signing = await scanLithosViaHergmesAndExplorer(state, explorer, strictOptions);
+    assert.equal(signing.joinSafe, true);
+    assert.ok(signing.excludedKeys.has(kRetiredRecent.keyHash));
+
+    explorer.fetchRecentGateBoxes = async () => ({ ...history, blockId: makeHexId(1_002) });
+    const failure = await scanLithosViaHergmesAndExplorer(state, explorer, strictOptions).catch((error) => error);
+    assert.ok(failure instanceof LithosTipChangedError, "Reject an explorer on a different fork at the same height");
+  });
+
+  await test("Explorer tip lookup does not call a fallback endpoint when rate-limited", async () => {
+    const fetchOriginal = globalThis.fetch;
+    let reads = 0;
+    globalThis.fetch = async () => {
+      reads++;
+      return new Response("Too many requests", { status: 429 });
+    };
+    try {
+      const failure = await new LithosExplorerClient().fetchHeight().catch((error) => error);
+      assert.ok(failure instanceof LithosScanError && failure.status === 429);
+      assert.equal(reads, 1);
+    } finally {
+      globalThis.fetch = fetchOriginal;
+    }
+  });
+
+  await test("Retiring-key history rejects partial or overlapping Explorer pages", async () => {
+    const fetchOriginal = globalThis.fetch;
+    const rows = Array.from({ length: 250 }, (_, i) => ({
+      boxId: makeHexId(10_000 + i),
+      transactionId: makeHexId(20_000 + i),
+      creationHeight: 1_900_100 - i,
+      value: "1000000",
+      ergoTree: LITHOS_GATE_TREE,
+      assets: [{ tokenId: LITHOS_COLLATERAL_TOKEN_ID, amount: 1 }],
+      additionalRegisters: {}
+    }));
+    let defect: "short" | "overlap" | null = null;
+    globalThis.fetch = async (input) => {
+      const url = new URL(String(input));
+      const offset = Number(url.searchParams.get("offset"));
+      const limit = Number(url.searchParams.get("limit"));
+      const items = rows.slice(offset, offset + limit);
+      if (offset === 100 && defect === "short") items.pop();
+      if (offset === 100 && defect === "overlap") items[0] = rows[99];
+      return new Response(JSON.stringify({ total: rows.length, items }));
+    };
+    try {
+      const explorer = new LithosExplorerClient();
+      assert.equal((await explorer.fetchGateHistory(1_899_950)).length, rows.length);
+      for (const invalid of ["short", "overlap"] as const) {
+        defect = invalid;
+        const failure = await explorer.fetchGateHistory(1_899_950).catch((err) => err);
+        assert.ok(failure instanceof LithosScanError, `Reject ${invalid} history before signing`);
+      }
+    } finally {
+      globalThis.fetch = fetchOriginal;
+    }
+  });
+
   await test("6. Scanner fails closed on governance R5 change, incomplete queue, mempool fork, and Explorer lag", () => {
     // 6a. Governance changed config R5
     const badCfg = baseRawState();
@@ -782,6 +916,7 @@ async function run() {
         },
         {
           scanFresh: async () => snap,
+          getJoinTip: async () => snap,
           getLiveHeight: async () => snap.height,
           wallet: mockWallet
         }
@@ -803,6 +938,7 @@ async function run() {
         },
         {
           scanFresh: async () => snap,
+          getJoinTip: async () => snap,
           getLiveHeight: async () => snap.height,
           wallet: mockWallet
         }
@@ -824,7 +960,8 @@ async function run() {
         },
         {
           scanFresh: async () => snap,
-          getLiveHeight: async () => snap.height + 1,
+          getJoinTip: async () => ({ ...snap, height: snap.height + 1 }),
+          getLiveHeight: async () => snap.height,
           wallet: mockWallet
         }
       );
@@ -832,6 +969,124 @@ async function run() {
       threwMove = err instanceof LithosConflictError;
     }
     assert.ok(threwMove, "Executor must abort on pre-sign height drift");
+
+    const params = {
+      acknowledgeNoWithdrawal: true,
+      acknowledgeNotLithosClientWallet: true,
+      lenderAddress: kFree2.address,
+      priorityFeeNanoErg: 0n
+    };
+    const deps = { wallet: mockWallet, scanFresh: async () => snap,
+      getJoinTip: async () => snap, getLiveHeight: async () => snap.height };
+    const preview = await executeLithosJoin(params, {
+      ...deps,
+      scanFresh: async () => ({ ...snap, joinSafe: false })
+    }).catch((err) => err);
+    assert.ok(preview instanceof LithosConflictError || preview instanceof LithosRefusalError);
+    const retired = await executeLithosJoin({ ...params, lenderAddress: kRetiredRecent.address }, deps)
+      .catch((err) => err);
+    assert.ok(retired instanceof LithosRefusalError, "Spent recent PoS excludes the lender before signing");
+    const moved = await executeLithosJoin(params, {
+      ...deps,
+      getJoinTip: async () => ({ ...snap, blockId: makeHexId(9999) })
+    }).catch((err) => err);
+    assert.ok(moved instanceof LithosTipChangedError, "Refuse a reorg at the same height before signing");
+
+    const successor = {
+      ...snap,
+      tipEmission: { ...snap.tipEmission, box: { ...snap.tipEmission.box, boxId: makeHexId(9900) } }
+    };
+    assert.throws(() => assertLithosJoinContext(snap, successor, kFree2.keyHash), LithosConflictError);
+
+    let signCount = 0;
+    let broadcastCount = 0;
+    const signFixture: LithosExecDeps["wallet"]["signTx"] = async (unsigned) => {
+      signCount++;
+      return {
+        id: makeHexId(9998),
+        dataInputs: unsigned.dataInputs,
+        inputs: unsigned.inputs.map((input) => ({
+          boxId: input.boxId,
+          spendingProof: { proofBytes: "", extension: input.extension }
+        })),
+        outputs: []
+      };
+    };
+    const wallet = {
+      ...mockWallet,
+      signTx: signFixture,
+      submitTx: async () => { broadcastCount++; return makeHexId(9998); }
+    };
+    const changedRaw = baseRawState();
+    changedRaw.blockId = makeHexId(9997);
+    changedRaw.historicalGateBoxes.push(makePosBox({
+      boxId: makeHexId(9996), keyHash: kFree2.keyHash, height: changedRaw.height
+    }));
+    const changed = assembleLithosSnapshot(changedRaw);
+    const reusedAfterSigning = await executeLithosJoin(params, {
+      ...deps,
+      wallet,
+      scanFresh: async () => signCount === 0 ? snap : changed,
+      getJoinTip: async () => signCount === 0 ? snap : changed
+    }).catch((err) => err);
+    assert.ok(reusedAfterSigning instanceof LithosRefusalError, "Recheck spent PoS on a fork seen after wallet signing");
+    assert.equal(broadcastCount, 0);
+
+    const advancedRaw = baseRawState();
+    advancedRaw.height++;
+    advancedRaw.explorerHeight++;
+    advancedRaw.blockId = makeHexId(9995);
+    const advanced = assembleLithosSnapshot(advancedRaw);
+    signCount = 0;
+    const stillSafe = await executeLithosJoin(params, {
+      ...deps,
+      wallet,
+      scanFresh: async () => signCount === 0 ? snap : advanced,
+      getJoinTip: async () => signCount === 0 ? snap : advanced
+    });
+    assert.equal(stillSafe.txId, makeHexId(9998));
+    assert.equal(broadcastCount, 1, "Broadcast after a safe extension with unchanged Join inputs");
+
+    const occupied = { ...snap, excludedKeys: new Map(snap.excludedKeys) };
+    occupied.excludedKeys.set(kFree2.keyHash, {
+      keyHash: kFree2.keyHash, reason: "mempool_queue", detail: "The first Join is pending"
+    });
+    let markPromptStarted!: () => void;
+    let releasePrompt!: () => void;
+    const promptStarted = new Promise<void>((resolve) => { markPromptStarted = resolve; });
+    const promptRelease = new Promise<void>((resolve) => { releasePrompt = resolve; });
+    let scans = 0;
+    broadcastCount = 0;
+    const overlapDeps = {
+      ...deps,
+      scanFresh: async () => {
+        scans++;
+        return broadcastCount === 0 ? snap : occupied;
+      },
+      wallet: {
+        ...wallet,
+        async signTx(unsigned: Parameters<typeof signFixture>[0]) {
+          markPromptStarted();
+          await promptRelease;
+          return signFixture(unsigned);
+        }
+      }
+    };
+    const first = executeLithosJoin(params, overlapDeps);
+    await Promise.race([
+      promptStarted,
+      first.then(() => { throw new Error("Expected a blocked wallet prompt"); })
+    ]);
+    const second = executeLithosJoin(params, overlapDeps).catch((err) => err);
+    try {
+      await Promise.resolve();
+      assert.equal(scans, 1, "Overlapping Join requests wait for the current wallet prompt and submission");
+    } finally {
+      releasePrompt();
+    }
+    await first;
+    assert.ok(await second instanceof LithosRefusalError, "The second Join checks fresh state and refuses reuse");
+    assert.equal(broadcastCount, 1);
   });
 
   await test("10. Fee-book, clearance, bid heatmap, path APRs, and daily settlement/tx-fee analytics", () => {
@@ -942,14 +1197,131 @@ async function run() {
     assert.equal(report.buckets.length, 2, "Empty day 2 must not be zero-filled");
     assert.equal(report.avgSettledPriorityNano, 50_000_000n);
     assert.equal(report.avgTxFeeNano, 20_000_000n);
+    assert.equal(report.recentWeekAvgTxFeeNano, 20_000_000n);
     assert.equal(report.medianDailyTxFeeNano, 22_500_000n);
     assert.equal(report.busiestDayKey, "2026-05-03");
     assert.equal(report.avgNetPerBlockNano, 55_000_000n); // 85m + 20m - 50m
     assert.equal(report.bidSelectionCount, 2);
     assert.equal(report.clearanceSelectionCount, 1);
+    assert.equal(report.recentSettledBids.medianBidNano, null);
+    assert.equal(report.recentSettledBids.medianAprPct, null);
 
     const sampled = selectStratifiedBlockSamples(records, 1, 10);
     assert.equal(sampled.length, 2, "Stratified sampler picks 1 per active UTC day");
+  });
+
+  await test("11. Recent settled bid medians use the original queue entry and the full cycle", async () => {
+    const explorer = new LithosExplorerClient();
+    const tipHeight = 1_925_000;
+    const tipTimestampMs = Date.UTC(2026, 4, 30, 12);
+    const gate: LithosExplorerBoxWithBlock[] = [];
+    const collateral: LithosExplorerBoxWithBlock[] = [];
+    const blockFees = new Map<string, { height: number; feeNano: bigint }>();
+
+    // The floor position gained dust at activation. It still paid zero to bid.
+    const positions = [
+      { fee: 3_000_000n, age: 500, wait: 720, ago: 10, permitLit: 1n, blockFee: 8_000_000n },
+      { fee: 85_000_000n, age: 7_500, wait: 8_000, ago: 11, permitLit: 0n, blockFee: 0n },
+      { fee: 0n, age: 100, wait: 110, ago: 12, permitLit: 1n, blockFee: 1_000_000n },
+      { fee: 84_000_000n, age: 100, wait: 120, ago: 5_040, permitLit: 1n, blockFee: 1_000_000n },
+      { fee: 2_000_000n, age: 100, wait: 120, ago: 13, permitLit: 1n, blockFee: null }
+    ];
+    positions.forEach(({ fee, age, wait, ago, permitLit, blockFee }, i) => {
+      const height = tipHeight - ago;
+      const blockId = makeHexId(810 + i);
+      const activationTxId = makeHexId(820 + i);
+      const blockTxId = makeHexId(830 + i);
+      const queue = makeQueueBox({
+        boxId: makeHexId(840 + i), pkHex: kActive.pkHex, position: BigInt(i), priorityFee: fee, permitLit
+      });
+      const active = makeCollateralBox({ boxId: makeHexId(850 + i), pkHex: kActive.pkHex, height: height - age });
+      const pos = makePosBox({ boxId: makeHexId(860 + i), keyHash: kActive.keyHash, height });
+      gate.push(
+        { blockId: "", box: { ...queue, spentTransactionId: activationTxId, settlementHeight: height - wait } },
+        { blockId, box: { ...pos, transactionId: blockTxId } }
+      );
+      collateral.push({
+        blockId: "",
+        box: { ...active, transactionId: activationTxId, spentTransactionId: blockTxId, value: queue.value + 1_000_000n }
+      });
+      if (blockFee !== null) blockFees.set(blockId, { height, feeNano: blockFee });
+    });
+
+    explorer.fetchTipBlockSummary = async () => ({ height: tipHeight, timestampMs: tipTimestampMs, blockId: makeHexId(800) });
+    explorer.fetchRecentAddressBoxesWithBlock = async (address) => address === LITHOS_GATE_ADDRESS ? gate : collateral;
+    explorer.fetchBlockFeeInfo = async (blockId) => {
+      const info = blockFees.get(blockId);
+      return info ? { ...info, blockId, timestampMs: tipTimestampMs - (tipHeight - info.height) * 120_000 } : null;
+    };
+
+    const bidAprs: (number | null)[] = [];
+    const report = await loadLithosFeeHistory({
+      explorer,
+      windowDays: 14,
+      blockFeeCache: new Map(),
+      onUpdate({ recentSettledBids }) {
+        assert.equal(recentSettledBids.medianBidNano, 3_000_000n);
+        bidAprs.push(recentSettledBids.medianAprPct);
+      }
+    });
+    assert.equal(bidAprs[0], null, "The bid preset is available before block fees");
+    assert.equal(report.recentLithosBlocks, 4, "The block rate still uses the seven-day window on a 14-day report");
+    assert.equal(report.recentRetirementProofs.length, 4);
+    assert.equal(report.recentSettledBids.bidCount, 3, "Include only positive bids inside the last 5,040 blocks");
+    assert.equal(report.recentSettledBids.aprSampleCount, 2, "An unavailable fee is different from zero fees");
+    const bidApr = (0.089 / 2.919) * (365 / 2) * 100;
+    const clearedBidApr = (-0.002 / 3.001) * ((365 * 720) / 8_720) * 100;
+    const medianApr = report.recentSettledBids.medianAprPct;
+    assert.ok(medianApr !== null && Math.abs(medianApr - (bidApr + clearedBidApr) / 2) < 1e-9);
+  });
+
+  await test("Bid simulator respects FIFO activation, eligible ties, clearance, and economic limits", () => {
+    const height = 1_920_000;
+    const book: LithosBidBook = {
+      height,
+      blocksPerDay: 720,
+      joinsPerDay: 0,
+      futureBidTicks: [],
+      queue: [],
+      active: [],
+      retirements: []
+    };
+    const floor = recommendLithosBid(book, 0n, true, { seed: 5 });
+    assert.equal(floor?.bidNano, 0n, "Paying cannot improve the cycle with a free slot and no competition");
+    assert.equal(floor?.medianSettleBlocks, 2, "A new collateral position must activate before selection");
+    assert.equal(estimateLithosBid(book, 0n, 0n, true, { seed: 5 })?.expectedAprPct, floor?.expectedAprPct);
+    const bid = estimateLithosBid(book, 85_100_000n, 0n, true, { seed: 5 });
+    assert.equal(bid?.bidNano, 85_100_000n, "Quote the exact fee even when ranking uses whole ticks");
+    assert.equal(bid?.medianCycleDays, 722 / 720, "Cycle includes the coinbase lock");
+    assert.ok(bid?.expectedAprPct != null && bid.expectedAprPct < 0, "Allow negative APR on a manual bid");
+
+    const clearance = simulateLithosBids({
+      ...book,
+      active: [
+        { key: "overdue-1", bidTick: 0, height: height - 7_201 },
+        { key: "overdue-2", bidTick: 0, height: height - 7_200 }
+      ]
+    }, [0, 85], { seed: 5 });
+    assert.equal(clearance[0].medianSettleBlocks, 3);
+    assert.equal(clearance[1].medianSettleBlocks, 3, "A high bid cannot jump ahead of overdue boxes");
+
+    const crowded = {
+      ...book,
+      active: Array.from({ length: 100 }, (_, i) => ({ key: `live-${i}`, bidTick: 50, height })),
+      queue: [{ key: "queued-ahead", bidTick: 50 }]
+    };
+    const bids = simulateLithosBids(crowded, [50, 51], { seed: 13, activationDelay: 2 });
+    assert.equal(bids[1].medianSettleBlocks, 5, "A higher bid still waits for the older queued position");
+    assert.ok((bids[0].medianSettleBlocks ?? Infinity) > 5, "Matching a crowded bid step leaves a lottery");
+    assert.equal(recommendLithosBid({ ...crowded, blocksPerDay: 8 }, 0n, true, { seed: 13 })?.bidNano, 51_000_000n);
+
+    const unaffordable = { ...crowded, active: crowded.active.map((box) => ({ ...box, bidTick: 100 })),
+      queue: [{ key: "queued-ahead", bidTick: 100 }] };
+    assert.equal(recommendLithosBid(unaffordable, 0n, true, { seed: 13 })?.bidNano, 0n);
+    assert.equal(recommendLithosBid({ ...book, blocksPerDay: 0 }, 0n, false), null);
+    const beyondHorizon = estimateLithosBid({ ...book, blocksPerDay: 0.000_001 }, 0n, 0n, false, { seed: 5 });
+    assert.equal(beyondHorizon?.medianCycleDays, null);
+    assert.equal(beyondHorizon?.expectedAprPct, null);
   });
 
   const nodeProc = (
@@ -959,7 +1331,7 @@ async function run() {
   ).process;
 
   if (nodeProc?.env?.LIVE_SCAN === "1") {
-    await test("11. Live Mainnet Hergmes + Explorer scan & 7d settlement/tx-fee history", async () => {
+    await test("12. Live Mainnet Hergmes + Explorer scan & 7d settlement/tx-fee history", async () => {
       const stream = new LithosHergmesStream();
       const explorer = new LithosExplorerClient(DEFAULT_LITHOS_EXPLORER_URL);
       try {

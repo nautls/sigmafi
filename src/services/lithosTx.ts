@@ -11,6 +11,7 @@ import {
   ExecuteLithosJoinParams,
   formatLithosError,
   LithosClaimResult,
+  LithosConflictError,
   LithosExecDeps,
   LithosJoinResult,
   LithosWalletAdapter,
@@ -28,6 +29,13 @@ export function createLithosExecDeps(
   wallet: ReturnType<typeof useWalletStore>,
   lithos: ReturnType<typeof useLithosStore>
 ): LithosExecDeps {
+  const { sourceMode, explorerUrl } = lithos;
+  function assertJoinSource() {
+    if (lithos.sourceMode !== sourceMode || lithos.explorerUrl !== explorerUrl) {
+      throw new LithosConflictError("The data source changed during Join. Review the updated quote.");
+    }
+  }
+
   const walletAdapter: LithosWalletAdapter = {
     network: getNetworkType(),
     async getAddresses() {
@@ -60,8 +68,17 @@ export function createLithosExecDeps(
 
   return {
     wallet: walletAdapter,
-    scanFresh(signal?: AbortSignal) {
-      return lithos.scanStrictForJoin(signal);
+    async scanFresh(signal?: AbortSignal) {
+      assertJoinSource();
+      const snapshot = await lithos.scanStrictForJoin(signal);
+      assertJoinSource();
+      return snapshot;
+    },
+    async getJoinTip(snapshot, lenderKeyHash, signal) {
+      assertJoinSource();
+      const tip = await lithos.getAuthoritativeJoinTip(snapshot, lenderKeyHash, signal);
+      assertJoinSource();
+      return tip;
     },
     getLiveHeight(signal?: AbortSignal) {
       return lithos.getAuthoritativeHeight(signal);

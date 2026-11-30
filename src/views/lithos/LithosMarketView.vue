@@ -19,15 +19,19 @@ import LithosRevenuePanel from "./components/LithosRevenuePanel.vue";
 import { DISABLE_LITHOS_TX_SIGNING } from "@/constants";
 import {
   computeClearanceEconomics,
-  computeHighestBidEconomics,
   computePositionEconomics,
   computePriorityFeeBreakdown,
   computeSteppedPermits,
-  LITHOS_BID_STEP_NANO,
   LITHOS_JOIN_TX_FEE,
   LITHOS_PRINCIPAL_FLOOR,
+  LITHOS_SETTLED_BID_WINDOW_DAYS,
   pickFreeWalletKeys
 } from "@/services/lithos";
+import {
+  buildLithosBidBook,
+  type LithosBidQuote,
+  type LithosBidSimulationRequest
+} from "@/services/lithos/bidSimulation";
 import {
   LITHOS_EXPLORER_PRESETS,
   LithosSourceMode,
@@ -50,30 +54,38 @@ const keyDrawerOpen = ref<boolean>(false);
 const sourceSettingsOpen = ref<boolean>(false);
 const joinModalOpen = ref<boolean>(false);
 const refreshingWallet = ref<boolean>(false);
+const simulatingBid = ref(false);
+const recommendedBidNano = ref<bigint | null>(null);
+const bidQuoteResult = ref<{ revision: string; bidNano: bigint; quote: LithosBidQuote | null } | null>(null);
+const bidSimulationError = ref<string | null>(null);
+let bidWorker: Worker | null = null;
+let bidEstimateTimer: number | undefined;
 
 onMounted(() => {
   lithos.start();
-  void lithos.refreshFeeHistory();
+  scheduleBidEstimate();
 });
 
 onBeforeUnmount(() => {
+  stopBidSimulation();
   lithos.stop();
 });
 
-watch(activeTab, (tab) => {
-  if (tab === "feebook" || tab === "revenue") {
-    void lithos.refreshFeeHistory();
-  }
-});
-
 const snap = computed(() => lithos.snapshot);
+const marketChecksFailed = computed(() => {
+  const book = snap.value;
+  return book && (!book.pinsValid || !book.completenessOk || book.mempoolFork);
+});
+const marketUpdatedAt = computed(() => snap.value && new Date(snap.value.scannedAt).toLocaleString(undefined, {
+  month: "short", day: "numeric", hour: "numeric", minute: "2-digit"
+}));
 
 const priorityFeeNanoErg = computed<bigint>(() => {
   const clean = priorityFeeErgInput.value.trim();
   if (!clean) return 0n;
-  const num = Number(clean);
-  if (!Number.isFinite(num) || num < 0) return 0n;
-  return BigInt(Math.round(num * 1e9));
+  const nano = Number(clean) * 1e9;
+  if (!Number.isFinite(nano) || nano < 0) return 0n;
+  return BigInt(Math.round(nano));
 });
 
 const feeBreakdown = computed(() => computePriorityFeeBreakdown(priorityFeeNanoErg.value));
@@ -107,7 +119,7 @@ const hasEnoughErg = computed(() => lithos.walletErgNano >= totalErgNeeded.value
 const hasEnoughLit = computed(() => lithos.walletLitRaw >= steppedPermits.value.totalPermit);
 
 /** Highest priority fee currently waiting in the FIFO queue (confirmed + mempool). */
-const bestQueuedBidNano = computed<bigint>(() => {
+const highestQueuedBidNano = computed<bigint>(() => {
   const s = snap.value;
   if (!s) return 0n;
   let max = 0n;
@@ -120,32 +132,38 @@ const bestQueuedBidNano = computed<bigint>(() => {
   return max;
 });
 
-const bestQueuedBidErgStr = computed<string>(() => {
-  const n = bestQueuedBidNano.value;
-  const whole = n / 1_000_000_000n;
-  const frac = (n % 1_000_000_000n).toString().padStart(9, "0").replace(/0+$/, "");
-  return frac ? `${whole.toString()}.${frac}` : whole.toString();
-});
-
 const avgTxFeeNano = computed<bigint | null>(
   () => lithos.feeHistory?.avgTxFeeNano ?? null
 );
 
-/** Stat Card 1: APR + cycle for highest bids (matching the highest queued bid, or 0.001 ERG floor step). */
-const highestBidNanoForApr = computed<bigint>(() =>
-  bestQueuedBidNano.value > 0n ? bestQueuedBidNano.value : LITHOS_BID_STEP_NANO
-);
-
-const highestBidEconomics = computed(() => {
-  if (!snap.value) return null;
-  return computeHighestBidEconomics({
-    bidNano: highestBidNanoForApr.value,
-    permitLit: snap.value.nextPermitLit,
-    backlogAtJoin: snap.value.tipEmission.backlog,
-    blocksPerDay: snap.value.measuredBlocksPerDay,
-    avgTxFeeNano: avgTxFeeNano.value
-  });
+const recentSettledBids = computed(() => lithos.feeHistory?.recentSettledBids);
+const medianBidNano = computed(() => recentSettledBids.value?.medianBidNano ?? null);
+const medianBidApr = computed(() => recentSettledBids.value?.medianAprPct ?? null);
+const bidSimulationBook = computed(() => {
+  const market = snap.value;
+  const history = lithos.feeHistory;
+  if (!market || lithos.marketStale || !history || market.height - history.tipHeight > 60) return null;
+  return buildLithosBidBook(market, history.bidFlow);
 });
+const bidSimulationRevision = computed(() => {
+  const market = snap.value;
+  const history = lithos.feeHistory;
+  if (!bidSimulationBook.value || !market || !history) return null;
+  return [
+    market.blockId,
+    market.tipEmission.box.boxId,
+    history.fetchedAt,
+    history.recentWeekAvgTxFeeNano
+  ].join("/");
+});
+const currentBidQuoteResult = computed(() => {
+  const result = bidQuoteResult.value;
+  return result?.revision === bidSimulationRevision.value && result.bidNano === priorityFeeNanoErg.value
+    ? result
+    : null;
+});
+const currentBidQuote = computed(() => currentBidQuoteResult.value?.quote ?? null);
+watch([bidSimulationRevision, priorityFeeNanoErg], scheduleBidEstimate);
 
 /** Stat Card 2: APR + cycle for clearance boxes (`0 ERG` floor, cleared at 7,200 blocks). */
 const clearanceEconomics = computed(() => {
@@ -174,7 +192,7 @@ const walletKeyHashSet = computed(
 );
 
 const canOpenJoinReview = computed(() => {
-  if (!snap.value || !snap.value.pinsValid || !snap.value.joinSafe) return false;
+  if (!snap.value || marketChecksFailed.value) return false;
   if (!wallet.connected) return false;
   if (selectedLenderKeys.value.length < positionCount.value) return false;
   if (!hasEnoughErg.value || !hasEnoughLit.value) return false;
@@ -189,8 +207,83 @@ function fmtLit(raw: bigint): string {
   return formatNumber(Number(raw) / 1e9, 2, 0);
 }
 
+function bidInputValue(nano: bigint): string {
+  const whole = nano / 1_000_000_000n;
+  const fraction = (nano % 1_000_000_000n).toString().padStart(9, "0").replace(/0+$/, "");
+  return fraction ? `${whole}.${fraction}` : whole.toString();
+}
+
 function setPriorityPreset(val: string) {
+  const wasRecommending = simulatingBid.value;
+  if (wasRecommending) stopBidSimulation();
+  recommendedBidNano.value = null;
+  bidSimulationError.value = null;
   priorityFeeErgInput.value = val;
+  if (wasRecommending) scheduleBidEstimate();
+}
+
+function stopBidSimulation() {
+  window.clearTimeout(bidEstimateTimer);
+  bidWorker?.terminate();
+  bidWorker = null;
+  simulatingBid.value = false;
+}
+
+function scheduleBidEstimate() {
+  if (simulatingBid.value) return;
+  stopBidSimulation();
+  if (!bidSimulationRevision.value || currentBidQuoteResult.value) return;
+  bidEstimateTimer = window.setTimeout(() => simulateBid("estimate"), 150);
+}
+
+function simulateBid(kind: LithosBidSimulationRequest["kind"]) {
+  const book = bidSimulationBook.value;
+  const revision = bidSimulationRevision.value;
+  if (!book || !revision || simulatingBid.value) return;
+  stopBidSimulation();
+  const bidNano = priorityFeeNanoErg.value;
+  const settings = {
+    book,
+    blockFees: lithos.feeHistory?.recentWeekAvgTxFeeNano ?? 0n,
+    hasPermit: (snap.value?.nextPermitLit ?? 0n) > 0n
+  };
+  const request: LithosBidSimulationRequest = kind === "recommend"
+    ? { ...settings, kind }
+    : { ...settings, kind, bidNano };
+  if (kind === "recommend") {
+    bidSimulationError.value = null;
+    simulatingBid.value = true;
+  }
+  const finish = (quote: LithosBidQuote | null) => {
+    stopBidSimulation();
+    if (kind === "estimate") {
+      bidQuoteResult.value = { revision, bidNano, quote };
+      return;
+    }
+    if (quote && bidSimulationRevision.value) {
+      recommendedBidNano.value = quote.bidNano;
+      bidQuoteResult.value = { revision, bidNano: quote.bidNano, quote };
+      priorityFeeErgInput.value = bidInputValue(quote.bidNano);
+    } else {
+      bidSimulationError.value = "No bid recommendation available.";
+    }
+    scheduleBidEstimate();
+  };
+  try {
+    const worker = new Worker(new URL("../../services/lithos/bidSimulation.worker.ts", import.meta.url), {
+      type: "module"
+    });
+    bidWorker = worker;
+    worker.onmessage = (event: MessageEvent<LithosBidQuote | null>) => {
+      if (bidWorker === worker) finish(event.data);
+    };
+    worker.onerror = () => {
+      if (bidWorker === worker) finish(null);
+    };
+    worker.postMessage(request);
+  } catch {
+    finish(null);
+  }
 }
 
 function changeCount(delta: number) {
@@ -257,9 +350,9 @@ function switchSource(mode: LithosSourceMode) {
               :class="
                 !snap
                   ? 'is-idle'
-                  : snap.joinSafe
-                    ? ''
-                    : 'is-warn'
+                  : lithos.marketStale || marketChecksFailed
+                    ? 'is-warn'
+                    : ''
               "
             />
             <span>
@@ -336,26 +429,39 @@ function switchSource(mode: LithosSourceMode) {
       </div>
     </section>
 
+    <div
+      v-if="lithos.marketStale && snap"
+      class="flex items-start gap-2.5 rounded-2xl border border-[color:var(--sf-line)] bg-[color:var(--sf-well-inset)] px-4 py-3 text-[12.5px] text-[color:var(--sf-ink-2)]"
+      role="status"
+    >
+      <refresh-cw-icon class="mt-0.5 h-4 w-4 shrink-0" />
+      <div>
+        <div class="font-semibold">Showing the last market update</div>
+        <p>Block #{{ snap.height.toLocaleString("en-US") }} · {{ marketUpdatedAt }}</p>
+        <p v-if="lithos.error" class="text-[11.5px] text-[color:var(--sf-muted)]">{{ lithos.error }}</p>
+      </div>
+    </div>
+
     <!-- Safety / Error Banners -->
     <div
-      v-if="lithos.error"
+      v-else-if="lithos.error"
       class="flex items-start gap-2.5 rounded-2xl border border-[color:var(--sf-line-ask)] bg-[color:var(--sf-ask-soft)]/70 px-4 py-3 text-[12.5px] text-[color:var(--sf-ask)]"
     >
       <alert-triangle-icon class="mt-0.5 h-4 w-4 shrink-0" />
       <div class="space-y-0.5">
-        <div class="font-semibold">Scanner Unavailable — Joins Halted (Fail-Closed)</div>
+        <div class="font-semibold">Market data unavailable</div>
         <p class="text-[12px] text-[color:var(--sf-ink)]">{{ lithos.error }}</p>
       </div>
     </div>
 
     <div
-      v-else-if="snap && (!snap.pinsValid || !snap.joinSafe)"
+      v-else-if="snap && marketChecksFailed"
       class="flex items-start gap-2.5 rounded-2xl border border-[color:var(--sf-line-ask)] bg-[color:var(--sf-ask-soft)]/70 px-4 py-3 text-[12.5px] text-[color:var(--sf-ask)]"
     >
       <alert-triangle-icon class="mt-0.5 h-4 w-4 shrink-0" />
       <div class="space-y-0.5">
         <div class="font-semibold">
-          {{ !snap.pinsValid ? "Contract Hash Pin Mismatch — Joins Disabled" : "Pre-Flight Safety Gate Active" }}
+          {{ !snap.pinsValid ? "Contract hash pin mismatch" : "Market state is still syncing" }}
         </div>
         <p class="text-[12px] text-[color:var(--sf-ink)]">
           {{ snap.pinError || snap.joinBlockReason }}
@@ -365,43 +471,44 @@ function switchSource(mode: LithosSourceMode) {
 
     <!-- Market KPI Strip -->
     <section class="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
-      <!-- 1. Highest Bid APR + Cycle -->
+      <!-- 1. Recent Bid APR -->
       <div
         class="sf-terminal-plate rounded-2xl px-4 py-3"
-        :title="
-          highestBidEconomics?.includesTxFees
-            ? 'Annualised ERG return for bidding Bid to be first (includes 7d average block tx fees)'
-            : 'Annualised ERG return for bidding Bid to be first (before block tx fees)'
-        "
+        title="Median annualised ERG return on settled positions that paid a priority fee. Uses measured block fees, standard join and claim fees, and time from queue entry through coinbase unlock."
       >
         <div class="sf-mono text-[10px] font-semibold uppercase tracking-[0.11em] text-[color:var(--sf-muted)]">
-          Highest Bid APR
+          Recent Bid APR ({{ LITHOS_SETTLED_BID_WINDOW_DAYS }}d)
         </div>
         <div
           class="sf-mono mt-1 text-[20px] font-bold"
           :class="
-            highestBidEconomics?.aprPct == null
+            medianBidApr === null
               ? 'text-[color:var(--sf-ink)]'
-              : highestBidEconomics.aprPct >= 0
+              : medianBidApr >= 0
                 ? 'text-[color:var(--sf-bid)]'
                 : 'text-[color:var(--sf-ask)]'
           "
         >
-          <template v-if="highestBidEconomics?.aprPct != null">
-            {{ formatNumber(highestBidEconomics.aprPct, 1, 1) }}%
-          </template>
-          <template v-else-if="snap">N/A</template>
+          <template v-if="medianBidApr !== null">{{ formatNumber(medianBidApr, 1, 1) }}%</template>
           <template v-else>—</template>
         </div>
         <div class="sf-mono mt-0.5 text-[11px] text-[color:var(--sf-muted)]">
-          <template v-if="highestBidEconomics?.cycleDays != null">
-            ~{{ formatNumber(highestBidEconomics.cycleDays, 1, 1) }}d cycle ·
-            {{ fmtErg(highestBidEconomics.bidNano, 4) }} ERG{{
-              highestBidEconomics.includesTxFees ? " (incl. fees)" : " + fees"
-            }}
+          <template v-if="medianBidNano !== null && recentSettledBids">
+            {{ bidInputValue(medianBidNano) }} ERG median bid
+            <span
+              v-if="recentSettledBids.aprSampleCount > 0"
+              class="block"
+              :title="`${recentSettledBids.aprSampleCount} of ${recentSettledBids.bidCount} settled bids had measured block fees`"
+            >
+              {{ recentSettledBids.aprSampleCount }} APR {{ recentSettledBids.aprSampleCount === 1 ? "sample" : "samples" }}
+            </span>
+            <span v-else class="block">
+              {{ lithos.feeHistoryLoading ? "Loading block fees…" : "Block fees unavailable" }}
+            </span>
           </template>
-          <template v-else-if="snap">Wait unmeasurable (0 blocks)</template>
-          <template v-else>Loading...</template>
+          <template v-else-if="lithos.feeHistoryLoading">Loading…</template>
+          <template v-else-if="lithos.feeHistoryError">Bid history unavailable</template>
+          <template v-else>No settled bid samples</template>
         </div>
       </div>
 
@@ -461,7 +568,7 @@ function switchSource(mode: LithosSourceMode) {
             {{ formatNumber(snap.measuredBlocksPerDay, 1, 1) }}
             <span class="text-[12px] font-normal text-[color:var(--sf-muted)]">blk/d</span>
           </template>
-          <template v-else-if="snap">0 blk/d</template>
+          <template v-else-if="snap && lithos.feeHistory">0 blk/d</template>
           <template v-else>—</template>
         </div>
         <div class="mt-0.5 text-[11px] text-[color:var(--sf-muted)]">
@@ -758,62 +865,114 @@ function switchSource(mode: LithosSourceMode) {
 
           <!-- Priority Fee Input -->
           <div class="space-y-1.5">
-            <div class="flex flex-wrap items-center justify-between gap-1.5">
-              <label
-                for="lithos-priority-fee"
-                class="inline-flex items-center gap-1 text-[11.5px] font-medium text-[color:var(--sf-ink-2)]"
+            <label
+              for="lithos-priority-fee"
+              class="block text-[11.5px] font-medium text-[color:var(--sf-ink-2)]"
+            >
+              Priority Fee (ERG / pos)
+            </label>
+            <div class="relative flex flex-wrap items-center gap-1">
+              <button
+                v-for="preset in ['0', '0.001', '0.005', '0.01']"
+                :key="preset"
+                type="button"
+                class="sf-mono rounded-md border px-1.5 py-0.5 text-[10px] transition-colors"
+                :class="
+                  priorityFeeErgInput === preset
+                    ? 'border-[color:var(--sf-line-cobalt)] bg-[color:var(--sf-cobalt-soft)] text-[color:var(--sf-cobalt)]'
+                    : 'border-[color:var(--sf-line)] bg-[color:var(--sf-well-inset)] text-[color:var(--sf-muted)] hover:text-[color:var(--sf-ink)]'
+                "
+                @click="setPriorityPreset(preset)"
               >
-                <span>Priority Fee (ERG / pos)</span>
-                <help-circle-icon
-                  class="h-3.5 w-3.5 text-[color:var(--sf-dim)]"
-                  title="Optional extra ERG to rank higher inside the active collateral set (does not skip the FIFO queue). 20% goes to the block finder, 80% to the pool."
-                />
-              </label>
-              <div class="flex flex-wrap items-center gap-1">
+                {{ preset }}
+              </button>
+              <button
+                v-if="snap"
+                type="button"
+                class="sf-mono rounded-md border px-1.5 py-0.5 text-[10px] font-semibold transition-colors"
+                :class="
+                  highestQueuedBidNano > 0n && priorityFeeNanoErg === highestQueuedBidNano
+                    ? 'border-[color:var(--sf-line-cobalt)] bg-[color:var(--sf-cobalt)] text-white'
+                    : 'border-[color:var(--sf-line-cobalt)] bg-[color:var(--sf-cobalt-soft)] text-[color:var(--sf-cobalt)] hover:brightness-110'
+                "
+                :title="`Set to highest queued bid (${fmtErg(highestQueuedBidNano, 4)} ERG)`"
+                @click="setPriorityPreset(bidInputValue(highestQueuedBidNano))"
+              >
+                Highest Bid
+              </button>
+              <button
+                type="button"
+                class="sf-mono rounded-md border px-1.5 py-0.5 text-[10px] font-semibold transition-colors disabled:opacity-50"
+                :class="
+                  medianBidNano !== null && priorityFeeNanoErg === medianBidNano
+                    ? 'border-[color:var(--sf-line-cobalt)] bg-[color:var(--sf-cobalt)] text-white'
+                    : 'border-[color:var(--sf-line-cobalt)] bg-[color:var(--sf-cobalt-soft)] text-[color:var(--sf-cobalt)] enabled:hover:brightness-110'
+                "
+                :disabled="medianBidNano === null"
+                :title="
+                  medianBidNano === null
+                    ? 'Median settled bid unavailable'
+                    : `Set to the ${LITHOS_SETTLED_BID_WINDOW_DAYS}d median settled bid (${bidInputValue(medianBidNano)} ERG)`
+                "
+                @click="medianBidNano !== null && setPriorityPreset(bidInputValue(medianBidNano))"
+              >
+                Median Bid
+              </button>
+              <div class="inline-flex shrink-0 items-center gap-1">
                 <button
-                  v-for="preset in ['0', '0.001', '0.005', '0.01']"
-                  :key="preset"
                   type="button"
-                  class="sf-mono rounded-md border px-1.5 py-0.5 text-[10px] transition-colors"
-                  :class="
-                    priorityFeeErgInput === preset
-                      ? 'border-[color:var(--sf-line-cobalt)] bg-[color:var(--sf-cobalt-soft)] text-[color:var(--sf-cobalt)]'
-                      : 'border-[color:var(--sf-line)] bg-[color:var(--sf-well-inset)] text-[color:var(--sf-muted)] hover:text-[color:var(--sf-ink)]'
-                  "
-                  @click="setPriorityPreset(preset)"
-                >
-                  {{ preset }}
-                </button>
-                <button
-                  v-if="snap"
-                  type="button"
-                  class="sf-mono rounded-md border px-1.5 py-0.5 text-[10px] font-semibold transition-colors"
-                  :class="
-                    bestQueuedBidNano > 0n && priorityFeeNanoErg === bestQueuedBidNano
+                  class="sf-mono whitespace-nowrap rounded-md border px-1.5 py-0.5 text-[10px] font-semibold transition-colors disabled:opacity-50"
+                  :class="[
+                    recommendedBidNano !== null && recommendedBidNano === priorityFeeNanoErg
                       ? 'border-[color:var(--sf-line-cobalt)] bg-[color:var(--sf-cobalt)] text-white'
-                      : 'border-[color:var(--sf-line-cobalt)] bg-[color:var(--sf-cobalt-soft)] text-[color:var(--sf-cobalt)] hover:brightness-110'
-                  "
-                  :title="`Set to highest queued bid (${fmtErg(bestQueuedBidNano, 4)} ERG)`"
-                  @click="setPriorityPreset(bestQueuedBidErgStr)"
+                      : 'border-[color:var(--sf-line-cobalt)] bg-[color:var(--sf-cobalt-soft)] text-[color:var(--sf-cobalt)] enabled:hover:brightness-110',
+                    { 'motion-safe:animate-pulse': simulatingBid }
+                  ]"
+                  :disabled="!bidSimulationBook || simulatingBid"
+                  :aria-busy="simulatingBid"
+                  @click="simulateBid('recommend')"
                 >
-                  Best Bid
+                  Best Bid (Simulated)
                 </button>
+                <span class="group inline-flex">
+                  <button
+                    type="button"
+                    class="grid h-5 w-5 place-items-center rounded-md text-[color:var(--sf-dim)] hover:text-[color:var(--sf-cobalt)] focus-visible:text-[color:var(--sf-cobalt)]"
+                    aria-label="How bid simulation works"
+                    aria-describedby="lithos-bid-simulation-tooltip"
+                  >
+                    <help-circle-icon class="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                  <span
+                    id="lithos-bid-simulation-tooltip"
+                    role="tooltip"
+                    class="sf-popover pointer-events-none absolute right-0 top-full z-30 mt-1 hidden w-64 max-w-full rounded-xl p-3 text-[11px] leading-relaxed text-[color:var(--sf-ink-2)] group-hover:block group-focus-within:block"
+                  >
+                    The simulation replays the queue and active set to estimate when the next
+                    position settles and unlocks. It assumes constant hashrate and picks the bid
+                    with the highest modeled net APR.
+                  </span>
+                </span>
               </div>
             </div>
             <div class="sf-input-well flex items-center justify-between rounded-xl px-3 py-2">
               <input
                 id="lithos-priority-fee"
-                v-model="priorityFeeErgInput"
+                :value="priorityFeeErgInput"
                 type="number"
                 min="0"
-                step="0.001"
+                step="any"
                 placeholder="0"
                 class="sf-mono w-full bg-transparent text-[13.5px] font-semibold text-[color:var(--sf-ink)] outline-none"
+                @input="setPriorityPreset(($event.target as HTMLInputElement).value)"
               />
               <span class="sf-mono ml-2 text-[11px] font-semibold text-[color:var(--sf-muted)]">
                 ERG
               </span>
             </div>
+            <p v-if="bidSimulationError" class="text-[11px] text-[color:var(--sf-warn)]" role="status">
+              {{ bidSimulationError }}
+            </p>
             <p v-if="feeBreakdown.belowSoftFloor" class="text-[11px] text-[color:var(--sf-warn)]">
               Lithos client convention discourages nonzero priority fees below 0.001 ERG.
             </p>
@@ -945,7 +1104,7 @@ function switchSource(mode: LithosSourceMode) {
               </span>
             </div>
             <div class="flex items-center justify-between">
-              <span class="text-[color:var(--sf-muted)]">Returnable LIT Permit (Exact)</span>
+              <span class="text-[color:var(--sf-muted)]">Estimated Returnable LIT Permit</span>
               <span class="sf-mono font-semibold text-[color:var(--sf-cobalt)]">
                 {{ fmtLit(steppedPermits.totalPermit) }} LIT
               </span>
@@ -970,13 +1129,23 @@ function switchSource(mode: LithosSourceMode) {
               class="flex items-center justify-between border-t border-[color:var(--sf-line)] pt-1.5"
             >
               <span class="text-[color:var(--sf-muted)]">Est. Cycle / APR</span>
-              <span class="sf-mono font-semibold text-[color:var(--sf-ink)]">
-                <template v-if="liveEconomics?.estimatedAprPct != null">
-                  ~{{ formatNumber(liveEconomics.estimatedCycleDays ?? 0, 1, 1) }}d ·
-                  {{ formatNumber(liveEconomics.estimatedAprPct, 1, 1) }}% APR
+              <span class="sf-mono text-right font-semibold text-[color:var(--sf-ink)]">
+                <template v-if="currentBidQuote?.medianCycleDays != null">
+                  ~{{ formatNumber(currentBidQuote.medianCycleDays, 1, 1) }}d ·
+                  <template v-if="currentBidQuote.expectedAprPct !== null">
+                    {{ formatNumber(currentBidQuote.expectedAprPct, 1, 1) }}% modeled APR
+                  </template>
+                  <template v-else>APR unavailable</template>
                 </template>
-                <template v-else>Unmeasurable (no blocks yet)</template>
+                <template v-else-if="currentBidQuote">Beyond simulation horizon</template>
+                <template v-else-if="bidSimulationBook && !currentBidQuoteResult">Calculating…</template>
+                <template v-else-if="currentBidQuoteResult">Estimate unavailable</template>
+                <template v-else>Waiting for live market data</template>
               </span>
+            </div>
+            <div v-if="currentBidQuote?.p90CycleDays != null" class="text-right text-[10.5px] text-[color:var(--sf-muted)]">
+              90% of runs unlocked within {{ formatNumber(currentBidQuote.p90CycleDays, 1, 1) }}d
+              for the next position.
             </div>
           </div>
 
@@ -1001,7 +1170,7 @@ function switchSource(mode: LithosSourceMode) {
             <span>
               <template v-if="!snap">Syncing Protocol...</template>
               <template v-else-if="!snap.pinsValid">Contract Pin Mismatch — Disabled</template>
-              <template v-else-if="!snap.joinSafe">Waiting for Safe Scan...</template>
+              <template v-else-if="marketChecksFailed">Waiting for complete market data…</template>
               <template v-else-if="selectedLenderKeys.length < positionCount">
                 Derive Free EIP-3 Address First
               </template>

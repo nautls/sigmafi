@@ -5,26 +5,34 @@ import { useWalletStore } from "./walletStore";
 import { useZcStore } from "./zcStore";
 import { ERG_TOKEN_ID } from "@/constants";
 import {
+  assembleLithosMarketFromHergmes,
+  assertLithosJoinContext,
+  assertSameLithosTip,
   buildLenderKeyInfoList,
   DEFAULT_LITHOS_EXPLORER_URL,
-  DEFAULT_RATE_WINDOW_BLOCKS,
   EvaluatedWalletKey,
   evaluateWalletLenderKeys,
   ExclusionEntry,
+  LITHOS_BLOCKS_PER_DAY,
   LITHOS_LIT_TOKEN_ID,
   LITHOS_RETIRING_HOLD_BLOCKS,
+  LITHOS_SETTLED_BID_WINDOW_DAYS,
   LithosBlockFeeInfo,
   LithosCoinbaseBox,
   LithosCollateralBox,
+  LithosConflictError,
   LithosExplorerClient,
   LithosFeeHistoryReport,
   LithosHergmesStream,
   LithosMarketSnapshot,
   LithosProofOfSpendBox,
   LithosQueueBox,
+  LithosScanError,
+  LithosTipChangedError,
   loadLithosFeeHistory,
   OFFICIAL_LITHOS_EXPLORER_URL,
   scanCoinbasesForLenderKeys,
+  scanLithosMarketViaExplorer,
   scanLithosViaExplorerOnly,
   scanLithosViaHergmesAndExplorer
 } from "@/services/lithos";
@@ -67,7 +75,9 @@ const LITHOS_SOURCE_KEY = "sigmafi.lithos.sourceMode";
 const LITHOS_EXPLORER_KEY = "sigmafi.lithos.explorerUrl";
 const EXPLORER_POLL_MS = 20_000;
 const COINBASE_REFRESH_MIN_MS = 12_000;
-const FEE_HISTORY_CACHE_TTL_MS = 90_000;
+const MAX_REFRESH_DELAY_MS = 5 * 60_000;
+const FEE_HISTORY_CACHE_TTL_MS = 5 * 60_000;
+const FEE_HISTORY_RETRY_MS = 20_000;
 
 // Confirmed Ergo blocks are immutable — cache block fee & timestamp across refreshes/windows
 const blockFeeCache = new Map<string, LithosBlockFeeInfo>();
@@ -110,7 +120,8 @@ export const useLithosStore = defineStore("lithos", () => {
   const loading = ref<boolean>(true);
   const refreshing = ref<boolean>(false);
   const error = ref<string | null>(null);
-  const snapshot = shallowRef<LithosMarketSnapshot | null>(null);
+  const marketBook = shallowRef<LithosMarketSnapshot | null>(null);
+  const marketStale = ref(false);
 
   const coinbases = shallowRef<LithosCoinbaseBox[]>([]);
   const coinbasesLoading = ref<boolean>(false);
@@ -120,16 +131,54 @@ export const useLithosStore = defineStore("lithos", () => {
   const feeHistory = shallowRef<LithosFeeHistoryReport | null>(null);
   const feeHistoryLoading = ref<boolean>(false);
   const feeHistoryError = ref<string | null>(null);
+  const verifiedRetirementHistory = shallowRef<Pick<LithosMarketSnapshot, "height" | "blockId" | "retiringPos50Blocks"> | null>(null);
+
+  const snapshot = computed<LithosMarketSnapshot | null>(() => {
+    const book = marketBook.value;
+    if (!book) return null;
+    const count = feeHistory.value?.recentLithosBlocks ?? 0;
+    // Cached retirements are review hints. The executor gets its own complete live scan.
+    const verified = verifiedRetirementHistory.value;
+    const cachedProofs = verified && verified.height >= book.height && verified.blockId !== book.blockId
+      ? []
+      : verified?.retiringPos50Blocks ?? [];
+    const retiring = new Map(book.retiringPos50Blocks.map((pos) => [pos.box.boxId, pos]));
+    const excludedKeys = new Map(book.excludedKeys);
+    for (const pos of [...cachedProofs, ...(feeHistory.value?.recentRetirementProofs ?? [])]) {
+      if (pos.minedHeight > book.height || pos.minedHeight < book.height - LITHOS_RETIRING_HOLD_BLOCKS) continue;
+      retiring.set(pos.box.boxId, pos);
+      if (!excludedKeys.has(pos.retiredKeyHash)) {
+        excludedKeys.set(pos.retiredKeyHash, {
+          keyHash: pos.retiredKeyHash,
+          reason: "pos_retiring_50blk",
+          detail: `Recently retired at block #${pos.minedHeight}`
+        });
+      }
+    }
+    return {
+      ...book,
+      retiringPos50Blocks: Array.from(retiring.values()),
+      excludedKeys,
+      measuredBlocksPerDay: count > 0 ? count / LITHOS_SETTLED_BID_WINDOW_DAYS : null,
+      recentBlocksCount: count,
+      recentBlocksWindow: LITHOS_SETTLED_BID_WINDOW_DAYS * LITHOS_BLOCKS_PER_DAY
+    };
+  });
 
   const isMainnet = computed(() => getNetworkType() === Network.Mainnet);
 
   let subscribers = 0;
   let unsubStream: (() => void) | null = null;
-  let pollTimer: number | null = null;
-  let scanInFlight = false;
-  let scanPending = false;
-  let lastCoinbaseScanAt = 0;
-  let feeHistoryAbort: AbortController | null = null;
+  let marketTimer: number | undefined;
+  let marketRead: AbortController | null = null;
+  let marketPollDelay = EXPLORER_POLL_MS;
+  let lastCoinbaseAttemptAt = 0;
+  let lastCoinbaseBlockId: string | undefined;
+  let coinbaseRead: AbortController | null = null;
+  let feeHistoryTimer: number | undefined;
+  let feeHistoryRetryDelay = FEE_HISTORY_RETRY_MS;
+  let feeHistoryRead: { controller: AbortController; days: 7 | 14 | 30 } | null = null;
+  let activeSafetyScans = 0;
 
   function resolveHergmesUrl(): string {
     const zcUrl = getZcHergmesUrl();
@@ -148,64 +197,76 @@ export const useLithosStore = defineStore("lithos", () => {
     streamPhase.value = stream.getState().phase;
   }
 
+  function marketUnavailable(message: string) {
+    error.value = message;
+    marketStale.value = marketBook.value !== null;
+    loading.value = false;
+  }
+
+  function publishMarket(next: LithosMarketSnapshot, force: boolean) {
+    if (next.pinsValid && !next.completenessOk && marketBook.value?.completenessOk) {
+      marketUnavailable(next.completenessError || "Waiting for a complete market update.");
+      return;
+    }
+    marketBook.value = next;
+    marketStale.value = false;
+    error.value = null;
+    loading.value = false;
+    if (wallet.connected) void refreshCoinbases(force);
+  }
+
+  function updateHergmesMarket(force = false) {
+    try {
+      const state = stream.getState();
+      streamPhase.value = state.phase;
+      if (state.phase !== "live" || !state.tip) {
+        if (marketBook.value || state.phase === "rejected" || state.phase === "disconnected") {
+          marketUnavailable(state.error?.message || "Waiting for Hergmes to reconnect.");
+        }
+        return;
+      }
+      publishMarket(assembleLithosMarketFromHergmes(state), force);
+    } catch (err) {
+      marketUnavailable(err instanceof Error ? err.message : "Failed to load the Lithos book.");
+    }
+  }
+
   async function refreshSnapshot(force = false) {
     if (!isMainnet.value) {
-      loading.value = false;
-      error.value = "Lithos Collateral Market is currently configured for Mainnet only.";
+      marketUnavailable("Lithos Collateral Market is currently configured for Mainnet only.");
       return;
     }
-    if (scanInFlight) {
-      if (force) scanPending = true;
+    if (sourceMode.value === "hergmes") {
+      try {
+        attachHergmesIfNeeded();
+        updateHergmesMarket(force);
+      } catch (err) {
+        marketUnavailable(err instanceof Error ? err.message : "Could not connect to Hergmes.");
+      }
       return;
     }
-    scanInFlight = true;
+    if (marketRead) return;
+
+    window.clearTimeout(marketTimer);
+    const controller = new AbortController();
+    marketRead = controller;
     refreshing.value = true;
     try {
-      let next: LithosMarketSnapshot;
-      if (sourceMode.value === "hergmes") {
-        attachHergmesIfNeeded();
-        const st = stream.getState();
-        streamPhase.value = st.phase;
-        if (st.phase !== "live" || !st.tip) {
-          const ready = await stream.waitUntilLive(12_000);
-          streamPhase.value = ready.phase;
-          next = await scanLithosViaHergmesAndExplorer(ready, explorer, {
-            rateWindowBlocks: DEFAULT_RATE_WINDOW_BLOCKS,
-            strictJoinSafety: false
-          });
-        } else {
-          next = await scanLithosViaHergmesAndExplorer(st, explorer, {
-            rateWindowBlocks: DEFAULT_RATE_WINDOW_BLOCKS,
-            strictJoinSafety: false
-          });
-        }
-      } else {
-        next = await scanLithosViaExplorerOnly(explorer, {
-          rateWindowBlocks: DEFAULT_RATE_WINDOW_BLOCKS,
-          strictJoinSafety: false
-        });
-      }
-
-      snapshot.value = next;
-      error.value = null;
-      loading.value = false;
-
-      if (
-        force ||
-        Date.now() - lastCoinbaseScanAt > COINBASE_REFRESH_MIN_MS ||
-        coinbases.value.length === 0
-      ) {
-        void refreshCoinbases(force);
-      }
+      const next = await scanLithosMarketViaExplorer(explorer, controller.signal);
+      if (controller.signal.aborted) return;
+      publishMarket(next, force);
+      marketPollDelay = EXPLORER_POLL_MS;
     } catch (err) {
-      error.value = err instanceof Error ? err.message : "Failed to scan Lithos protocol state.";
-      loading.value = false;
+      if (controller.signal.aborted) return;
+      marketUnavailable(err instanceof Error ? err.message : "Failed to load the Lithos book.");
+      marketPollDelay = Math.min(marketPollDelay * 2, MAX_REFRESH_DELAY_MS);
     } finally {
-      scanInFlight = false;
-      refreshing.value = false;
-      if (scanPending) {
-        scanPending = false;
-        void refreshSnapshot(false);
+      if (marketRead === controller) {
+        marketRead = null;
+        refreshing.value = false;
+        if (subscribers > 0 && sourceMode.value === "explorer") {
+          marketTimer = window.setTimeout(() => void refreshSnapshot(), marketPollDelay);
+        }
       }
     }
   }
@@ -219,34 +280,77 @@ export const useLithosStore = defineStore("lithos", () => {
     if (!isMainnet.value) {
       throw new Error("Lithos Collateral Market Joins are currently Mainnet-only.");
     }
-    if (sourceMode.value === "hergmes") {
-      attachHergmesIfNeeded();
-      const ready = await stream.waitUntilLive(12_000, signal);
-      streamPhase.value = ready.phase;
-      const snap = await scanLithosViaHergmesAndExplorer(ready, explorer, {
-        rateWindowBlocks: LITHOS_RETIRING_HOLD_BLOCKS + 10,
-        strictJoinSafety: true,
-        signal
-      });
-      snapshot.value = snap;
-      return snap;
-    }
-    const snap = await scanLithosViaExplorerOnly(explorer, {
+    const mode = sourceMode.value;
+    const safetyExplorer = new LithosExplorerClient(explorer.getEndpoint());
+    const options = {
       rateWindowBlocks: LITHOS_RETIRING_HOLD_BLOCKS + 10,
       strictJoinSafety: true,
       signal
-    });
-    snapshot.value = snap;
-    return snap;
+    };
+    async function scan() {
+      signal?.throwIfAborted();
+      if (mode === "explorer") return scanLithosViaExplorerOnly(safetyExplorer, options);
+
+      attachHergmesIfNeeded();
+      const ready = await stream.waitUntilLive(12_000, signal);
+      const next = await scanLithosViaHergmesAndExplorer(ready, safetyExplorer, options);
+      const current = stream.getState();
+      if (current.phase !== "live" || !current.tip) {
+        throw new LithosScanError("Hergmes left live sync during the Join check. Retry once it reconnects.");
+      }
+      assertSameLithosTip(next, { height: current.tip.height, blockId: current.tip.headerId.toLowerCase() });
+      return next;
+    }
+    activeSafetyScans++;
+    stopFeeHistoryReads();
+    try {
+      const verified = await scan().catch((err) => {
+        if (!(err instanceof LithosTipChangedError) || signal?.aborted) throw err;
+        return scan();
+      });
+      verifiedRetirementHistory.value = {
+        height: verified.height,
+        blockId: verified.blockId,
+        retiringPos50Blocks: verified.retiringPos50Blocks
+      };
+      return verified;
+    } finally {
+      activeSafetyScans--;
+      if (activeSafetyScans === 0) scheduleFeeHistory(FEE_HISTORY_RETRY_MS);
+    }
   }
 
   async function getAuthoritativeHeight(signal?: AbortSignal): Promise<number> {
     if (sourceMode.value === "hergmes") {
-      const tip = stream.getState().tip;
-      if (tip && tip.height > 0) return tip.height;
+      const state = stream.getState();
+      if (state.phase === "live" && state.tip && state.tip.height > 0) return state.tip.height;
     }
     const h = await explorer.fetchHeight(signal);
     return h.height;
+  }
+
+  async function getAuthoritativeJoinTip(
+    reviewed: LithosMarketSnapshot,
+    lenderKeyHash: string,
+    signal?: AbortSignal
+  ) {
+    signal?.throwIfAborted();
+    if (reviewed.sourceMode === "explorer" && sourceMode.value === "explorer") {
+      return explorer.fetchHeight(signal);
+    }
+    if (reviewed.sourceMode !== "hergmes+explorer" || sourceMode.value !== "hergmes") {
+      throw new LithosConflictError("The data source changed during Join. Review the updated quote.");
+    }
+    const state = stream.getState();
+    if (state.phase !== "live" || !state.tip) {
+      throw new LithosScanError("Hergmes disconnected during the Join safety check.");
+    }
+    const tip = { height: state.tip.height, blockId: state.tip.headerId.toLowerCase() };
+    if (tip.height === reviewed.height && tip.blockId === reviewed.blockId) {
+      // The strict history remains valid at this block. Check pending changes separately.
+      assertLithosJoinContext(reviewed, assembleLithosMarketFromHergmes(state), lenderKeyHash);
+    }
+    return tip;
   }
 
   async function checkTransaction(
@@ -275,66 +379,98 @@ export const useLithosStore = defineStore("lithos", () => {
 
   async function refreshCoinbases(force = false) {
     if (!isMainnet.value) return;
-    if (coinbasesLoading.value && !force) return;
-
-    const lenderKeys = buildLenderKeyInfoList(wallet.allAddresses);
+    const lenderKeys = wallet.connected ? buildLenderKeyInfoList(wallet.allAddresses) : [];
     if (lenderKeys.length === 0) {
+      coinbaseRead?.abort();
+      coinbaseRead = null;
       coinbases.value = [];
       coinbasesError.value = null;
+      coinbasesLoading.value = false;
+      lastCoinbaseBlockId = undefined;
       return;
     }
 
-    const currentHeight = snapshot.value?.height || zc.height || 0;
+    const currentHeight = marketBook.value?.height || zc.height || 0;
     if (currentHeight <= 0) return;
+    const blockId = marketBook.value?.blockId;
+    if (!force && (
+      coinbaseRead ||
+      (blockId && lastCoinbaseBlockId === blockId) ||
+      Date.now() - lastCoinbaseAttemptAt < COINBASE_REFRESH_MIN_MS
+    )) return;
 
+    coinbaseRead?.abort();
+    const controller = new AbortController();
+    coinbaseRead = controller;
+    lastCoinbaseAttemptAt = Date.now();
     coinbasesLoading.value = true;
     try {
-      const walletTrees = new Set(
-        buildLenderKeyInfoList(wallet.allAddresses).map((k) => `0008cd${k.pubKeyHex}`)
-      );
+      const walletTrees = new Set(lenderKeys.map((k) => `0008cd${k.pubKeyHex}`));
       const found = await scanCoinbasesForLenderKeys({
         lenderKeys,
         currentHeight,
         walletP2pkTrees: walletTrees,
         hergmesStream: sourceMode.value === "hergmes" ? stream : null,
-        explorer
+        explorer,
+        signal: controller.signal
       });
+      if (controller.signal.aborted) return;
       coinbases.value = found;
       coinbasesError.value = null;
-      lastCoinbaseScanAt = Date.now();
+      lastCoinbaseBlockId = blockId;
     } catch (err) {
+      if (controller.signal.aborted) return;
       coinbasesError.value =
         err instanceof Error ? err.message : "Failed to scan miner-reward coinbase boxes.";
     } finally {
-      coinbasesLoading.value = false;
+      if (coinbaseRead === controller) {
+        coinbaseRead = null;
+        coinbasesLoading.value = false;
+      }
     }
   }
 
+  function scheduleFeeHistory(delay: number) {
+    window.clearTimeout(feeHistoryTimer);
+    if (subscribers > 0) {
+      feeHistoryTimer = window.setTimeout(() => void refreshFeeHistory(undefined, !!feeHistoryError.value), delay);
+    }
+  }
+
+  function stopFeeHistoryReads() {
+    window.clearTimeout(feeHistoryTimer);
+    feeHistoryRead?.controller.abort();
+    feeHistoryRead = null;
+    feeHistoryLoading.value = false;
+  }
+
   async function refreshFeeHistory(days?: 7 | 14 | 30, force = false) {
-    if (!isMainnet.value) return;
+    if (!isMainnet.value || activeSafetyScans > 0) return;
     const targetDays = days ?? feeHistoryDays.value;
     feeHistoryDays.value = targetDays;
+    if (feeHistoryRead?.days === targetDays) return;
+    if (feeHistoryRead) stopFeeHistoryReads();
 
     const existing = feeHistory.value;
+    const age = existing ? Date.now() - existing.fetchedAt : Infinity;
     if (
       !force &&
       existing &&
       existing.windowDays === targetDays &&
       existing.txFeesComplete &&
-      Date.now() - existing.fetchedAt < FEE_HISTORY_CACHE_TTL_MS
+      age < FEE_HISTORY_CACHE_TTL_MS
     ) {
+      scheduleFeeHistory(FEE_HISTORY_CACHE_TTL_MS - age);
       return;
     }
 
-    if (feeHistoryAbort) {
-      feeHistoryAbort.abort();
-      feeHistoryAbort = null;
-    }
+    window.clearTimeout(feeHistoryTimer);
     const ctrl = new AbortController();
-    feeHistoryAbort = ctrl;
+    feeHistoryRead = { controller: ctrl, days: targetDays };
 
     feeHistoryLoading.value = true;
     feeHistoryError.value = null;
+    let nextRefreshDelay = FEE_HISTORY_CACHE_TTL_MS;
     try {
       const report = await loadLithosFeeHistory({
         explorer,
@@ -342,23 +478,27 @@ export const useLithosStore = defineStore("lithos", () => {
         blockFeeCache,
         signal: ctrl.signal,
         onUpdate(partial) {
-          if (!ctrl.signal.aborted) {
+          if (!ctrl.signal.aborted && (!existing?.txFeesComplete || existing.windowDays !== targetDays)) {
             feeHistory.value = partial;
           }
         }
       });
       if (!ctrl.signal.aborted) {
         feeHistory.value = report;
+        feeHistoryRetryDelay = FEE_HISTORY_RETRY_MS;
       }
     } catch (err) {
       if (!ctrl.signal.aborted) {
         feeHistoryError.value =
           err instanceof Error ? err.message : "Failed to load Lithos settlement & fee history.";
+        nextRefreshDelay = feeHistoryRetryDelay;
+        feeHistoryRetryDelay = Math.min(feeHistoryRetryDelay * 2, MAX_REFRESH_DELAY_MS);
       }
     } finally {
-      if (feeHistoryAbort === ctrl) {
-        feeHistoryAbort = null;
+      if (feeHistoryRead?.controller === ctrl) {
+        feeHistoryRead = null;
         feeHistoryLoading.value = false;
+        scheduleFeeHistory(nextRefreshDelay);
       }
     }
   }
@@ -369,6 +509,7 @@ export const useLithosStore = defineStore("lithos", () => {
   }
 
   function setSourceMode(mode: LithosSourceMode) {
+    if (sourceMode.value === mode) return;
     sourceMode.value = mode;
     try {
       localStorage.setItem(LITHOS_SOURCE_KEY, mode);
@@ -376,54 +517,49 @@ export const useLithosStore = defineStore("lithos", () => {
       // ignore
     }
     configureFeed();
-    void refreshSnapshot(true);
   }
 
   function setExplorerUrl(url: string) {
     explorer.setEndpoint(url);
+    if (explorerUrl.value === explorer.getEndpoint()) return;
     explorerUrl.value = explorer.getEndpoint();
     try {
       localStorage.setItem(LITHOS_EXPLORER_KEY, explorerUrl.value);
     } catch {
       // ignore
     }
-    void refreshSnapshot(true);
+    stopFeeHistoryReads();
+    coinbaseRead?.abort();
+    coinbaseRead = null;
+    coinbasesLoading.value = false;
+    lastCoinbaseBlockId = undefined;
+    if (sourceMode.value === "explorer") configureFeed();
+    if (subscribers > 0) void refreshFeeHistory(undefined, true);
+  }
+
+  function stopMarketReads() {
+    window.clearTimeout(marketTimer);
+    marketRead?.abort();
+    marketRead = null;
+    refreshing.value = false;
+    unsubStream?.();
+    unsubStream = null;
   }
 
   function configureFeed() {
-    if (pollTimer !== null) {
-      window.clearInterval(pollTimer);
-      pollTimer = null;
-    }
-    if (unsubStream) {
-      unsubStream();
-      unsubStream = null;
-    }
-    if (subscribers === 0 || !isMainnet.value) {
-      stream.stop();
-      return;
-    }
-
+    stopMarketReads();
+    marketPollDelay = EXPLORER_POLL_MS;
+    marketStale.value = marketBook.value !== null;
+    if (subscribers === 0) return;
     if (sourceMode.value === "hergmes") {
-      attachHergmesIfNeeded();
       unsubStream = stream.onUpdate(() => {
-        const st = stream.getState();
-        streamPhase.value = st.phase;
-        if (st.phase === "live" && st.tip) {
-          void refreshSnapshot(false);
-        }
+        updateHergmesMarket();
       });
-      // Periodic Explorer retiring-hold sync watchdog
-      pollTimer = window.setInterval(() => {
-        void refreshSnapshot(false);
-      }, EXPLORER_POLL_MS);
     } else {
       stream.stop();
       streamPhase.value = "idle";
-      pollTimer = window.setInterval(() => {
-        void refreshSnapshot(false);
-      }, EXPLORER_POLL_MS);
     }
+    void refreshSnapshot();
   }
 
   function start() {
@@ -431,24 +567,18 @@ export const useLithosStore = defineStore("lithos", () => {
     if (subscribers > 1) return;
 
     configureFeed();
-    void refreshSnapshot(true);
+    void refreshFeeHistory();
   }
 
   function stop() {
     subscribers = Math.max(0, subscribers - 1);
     if (subscribers > 0) return;
-    if (pollTimer !== null) {
-      window.clearInterval(pollTimer);
-      pollTimer = null;
-    }
-    if (unsubStream) {
-      unsubStream();
-      unsubStream = null;
-    }
-    if (feeHistoryAbort) {
-      feeHistoryAbort.abort();
-      feeHistoryAbort = null;
-    }
+    stopMarketReads();
+    marketStale.value = marketBook.value !== null;
+    stopFeeHistoryReads();
+    coinbaseRead?.abort();
+    coinbaseRead = null;
+    coinbasesLoading.value = false;
     stream.stop();
   }
 
@@ -464,11 +594,11 @@ export const useLithosStore = defineStore("lithos", () => {
 
   // Refresh coinbases when wallet connects or address list updates
   watch(
-    [() => wallet.connected, () => wallet.allAddresses.length],
+    [() => wallet.connected, () => wallet.allAddresses.join("\n")],
     () => {
-      if (subscribers > 0) {
-        void refreshCoinbases(true);
-      }
+      coinbases.value = [];
+      lastCoinbaseBlockId = undefined;
+      if (subscribers > 0) void refreshCoinbases(true);
     }
   );
 
@@ -609,6 +739,7 @@ export const useLithosStore = defineStore("lithos", () => {
     loading,
     refreshing,
     error,
+    marketStale,
     snapshot,
     coinbases,
     coinbasesLoading,
@@ -633,6 +764,7 @@ export const useLithosStore = defineStore("lithos", () => {
     refreshFeeHistory,
     setFeeHistoryDays,
     scanStrictForJoin,
+    getAuthoritativeJoinTip,
     getAuthoritativeHeight,
     checkTransaction,
     submitFallback,

@@ -12,7 +12,7 @@ import {
   ShieldIcon,
   XIcon
 } from "@zhuowenli/vue-feather-icons";
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
 import {
   DISABLE_LITHOS_TX_SIGNING,
   LITHOS_TX_SIGNING_DISABLED_MESSAGE
@@ -24,6 +24,7 @@ import {
   computePriorityFeeBreakdown,
   computeSteppedPermits,
   LITHOS_JOIN_TX_FEE,
+  LithosMarketSnapshot,
   minerRewardAddressFromPubKey
 } from "@/services/lithos";
 import { createLithosExecDeps, executeLithosJoin, formatLithosError } from "@/services/lithosTx";
@@ -54,6 +55,12 @@ const acknowledgeNotLithosClientWallet = ref(false);
 const errorMsg = ref<string | null>(null);
 const stepProgress = ref<{ current: number; total: number } | null>(null);
 const submittedTxs = ref<{ txId: string; position: string; address: string }[]>([]);
+const approvedQuote = shallowRef<{
+  readonly snapshot: LithosMarketSnapshot;
+  readonly lenderAddresses: readonly string[];
+  readonly priorityFeeNanoErg: bigint;
+  readonly permits: ReturnType<typeof computeSteppedPermits>;
+} | null>(null);
 
 const auditOpen = ref(false);
 const auditLoading = ref(false);
@@ -61,12 +68,15 @@ const auditError = ref<string | null>(null);
 const dryRunTx = ref<BuiltLithosJoinTx | null>(null);
 const copiedJson = ref(false);
 
-const snap = computed(() => lithos.snapshot);
-const positionCount = computed(() => props.lenderAddresses.length);
+const snap = computed(() => approvedQuote.value?.snapshot ?? lithos.snapshot);
+const lenderAddresses = computed(() => approvedQuote.value?.lenderAddresses ?? props.lenderAddresses);
+const positionCount = computed(() => lenderAddresses.value.length);
+const priorityFeeNanoErg = computed(() => approvedQuote.value?.priorityFeeNanoErg ?? props.priorityFeeNanoErg);
 
-const breakdown = computed(() => computePriorityFeeBreakdown(props.priorityFeeNanoErg));
+const breakdown = computed(() => computePriorityFeeBreakdown(priorityFeeNanoErg.value));
 
 const stepped = computed(() => {
+  if (approvedQuote.value) return approvedQuote.value.permits;
   if (!snap.value) return { perPosition: [] as bigint[], totalPermit: 0n };
   return computeSteppedPermits(
     snap.value.config.permit,
@@ -82,7 +92,7 @@ const firstEconomics = computed(() => {
   if (!snap.value) return null;
   const permit = stepped.value.perPosition[0] ?? snap.value.nextPermitLit;
   return computePositionEconomics({
-    priorityFee: props.priorityFeeNanoErg,
+    priorityFee: priorityFeeNanoErg.value,
     permitLit: permit,
     backlogAtJoin: snap.value.tipEmission.backlog,
     activeSetCount: snap.value.tipEmission.activeKeyHashes.length,
@@ -91,7 +101,7 @@ const firstEconomics = computed(() => {
 });
 
 const firstLenderRewardAddr = computed(() => {
-  const first = props.lenderAddresses[0];
+  const first = lenderAddresses.value[0];
   if (!first) return null;
   const evalItem = lithos.evaluatedWalletKeys.find((k) => k.address === first);
   if (!evalItem) return null;
@@ -102,9 +112,9 @@ const hasEnoughErg = computed(() => lithos.walletErgNano >= totalErgRequired.val
 const hasEnoughLit = computed(() => lithos.walletLitRaw >= stepped.value.totalPermit);
 
 const allKeysFree = computed(() => {
-  if (props.lenderAddresses.length === 0) return false;
+  if (lenderAddresses.value.length === 0) return false;
   const byAddr = new Map(lithos.evaluatedWalletKeys.map((k) => [k.address, k]));
-  return props.lenderAddresses.every((addr) => byAddr.get(addr)?.available === true);
+  return lenderAddresses.value.every((addr) => byAddr.get(addr)?.available === true);
 });
 
 const checklist = computed(() => {
@@ -116,17 +126,17 @@ const checklist = computed(() => {
       detail: s?.pinsValid ? "Guard, Gate, Var 64, Config R5 verified" : s?.pinError || "Unverified"
     },
     {
-      label: "Exhaustive Scan & 50-Block Hold",
-      ok: !!s?.joinSafe,
-      detail: s?.joinSafe
-        ? `Block #${s.height.toLocaleString("en-US")} · ${s.excludedKeys.size} keys scanned`
-        : s?.joinBlockReason || "Scan incomplete"
+      label: "Market snapshot",
+      ok: !!s?.completenessOk && !s.mempoolFork,
+      detail: s?.completenessOk && !s.mempoolFork
+        ? `Book at block #${s.height.toLocaleString("en-US")}`
+        : s?.completenessError || s?.joinBlockReason || "Market data unavailable"
     },
     {
       label: "Available Lender Key(s)",
       ok: allKeysFree.value,
       detail: allKeysFree.value
-        ? `${positionCount.value} key${positionCount.value === 1 ? "" : "s"} clear of active set, queue & 50-blk PoS hold`
+        ? `${positionCount.value} key${positionCount.value === 1 ? " appears" : "s appear"} free in the market book`
         : "Selected key is currently in use — close and refresh"
     },
     {
@@ -169,11 +179,14 @@ async function toggleAudit() {
 }
 
 async function buildDryRunAudit() {
-  if (!snap.value || !wallet.connected || props.lenderAddresses.length === 0) return;
+  const lenderAddress = lenderAddresses.value[0];
+  const priorityFee = priorityFeeNanoErg.value;
+  if (!snap.value || !wallet.connected || !lenderAddress) return;
   auditLoading.value = true;
   auditError.value = null;
   try {
-    const [changeAddress, usedAddresses, unusedAddresses, rawUtxos] = await Promise.all([
+    const [verifiedSnapshot, changeAddress, usedAddresses, unusedAddresses, rawUtxos] = await Promise.all([
+      lithos.scanStrictForJoin(),
       wallet.getChangeAddress(),
       wallet.getUsedAddresses(),
       wallet.getUnusedAddresses(),
@@ -186,13 +199,13 @@ async function buildDryRunAudit() {
     const walletUtxos = rawUtxos.map(normalizeWalletUtxo);
 
     dryRunTx.value = buildLithosJoinTx({
-      snapshot: snap.value,
-      exclusionMap: lithos.fullExclusionMap,
-      lenderAddress: props.lenderAddresses[0],
-      priorityFeeNanoErg: props.priorityFeeNanoErg,
+      snapshot: verifiedSnapshot,
+      exclusionMap: verifiedSnapshot.excludedKeys,
+      lenderAddress,
+      priorityFeeNanoErg: priorityFee,
       walletBook,
       walletUtxos,
-      creationHeight: snap.value.height
+      creationHeight: verifiedSnapshot.height
     });
   } catch (err) {
     auditError.value = formatLithosError(err);
@@ -216,26 +229,34 @@ async function copyUnsignedJson() {
 }
 
 async function handleSignAndJoin() {
-  if (!canExecute.value) return;
+  const snapshot = snap.value;
+  if (!canExecute.value || !snapshot) return;
+  const quote = {
+    snapshot,
+    lenderAddresses: [...lenderAddresses.value],
+    priorityFeeNanoErg: priorityFeeNanoErg.value,
+    permits: stepped.value
+  };
+  approvedQuote.value = quote;
   phase.value = "executing";
   errorMsg.value = null;
   submittedTxs.value = [];
 
   const deps = createLithosExecDeps(wallet, lithos);
-  const total = props.lenderAddresses.length;
+  const total = quote.lenderAddresses.length;
 
   try {
     for (let idx = 0; idx < total; idx++) {
       stepProgress.value = { current: idx + 1, total };
-      const addr = props.lenderAddresses[idx];
-      const maxPermitLit = stepped.value.perPosition[idx];
+      const addr = quote.lenderAddresses[idx];
+      const maxPermitLit = quote.permits.perPosition[idx];
 
       const res = await executeLithosJoin(
         {
           acknowledgeNoWithdrawal: acknowledgeNoWithdrawal.value,
           acknowledgeNotLithosClientWallet: acknowledgeNotLithosClientWallet.value,
           lenderAddress: addr,
-          priorityFeeNanoErg: props.priorityFeeNanoErg,
+          priorityFeeNanoErg: quote.priorityFeeNanoErg,
           maxPermitLit
         },
         deps
@@ -261,6 +282,7 @@ async function handleSignAndJoin() {
   } catch (err) {
     errorMsg.value = formatLithosError(err);
     phase.value = submittedTxs.value.length > 0 ? "partial" : "error";
+    if (phase.value === "error") approvedQuote.value = null;
     // Refresh snapshot so any race/permit movement is immediately reflected
     void lithos.refreshSnapshot(true);
     if (submittedTxs.value.length > 0) {
@@ -395,11 +417,11 @@ onBeforeUnmount(() => document.removeEventListener("keydown", onKey));
           </div>
         </div>
 
-        <!-- Pre-Flight Safety Checklist (§8) -->
+        <!-- Join review -->
         <div class="rounded-2xl border border-[color:var(--sf-line)] bg-[color:var(--sf-well-inset)] p-3.5">
           <div class="mb-2 flex items-center justify-between">
             <span class="sf-mono text-[10px] font-semibold uppercase tracking-[0.11em] text-[color:var(--sf-muted)]">
-              Pre-Flight Safety Checklist (§8)
+              Join Readiness
             </span>
             <button
               type="button"
@@ -408,7 +430,7 @@ onBeforeUnmount(() => document.removeEventListener("keydown", onKey));
               @click="lithos.refreshSnapshot(true)"
             >
               <refresh-cw-icon class="h-3 w-3" :class="lithos.refreshing ? 'animate-spin' : ''" />
-              <span>Rescan</span>
+              <span>Refresh book</span>
             </button>
           </div>
           <ul class="space-y-1.5">
@@ -432,6 +454,9 @@ onBeforeUnmount(() => document.removeEventListener("keydown", onKey));
               </span>
             </li>
           </ul>
+          <p class="mt-2 text-[11px] text-[color:var(--sf-muted)]">
+            Before each signature, SigmaFi rechecks the live queue, mempool and 50-block retiring-key hold.
+          </p>
         </div>
 
         <!-- Position Terms Disclosure (§3) -->
@@ -462,7 +487,7 @@ onBeforeUnmount(() => document.removeEventListener("keydown", onKey));
               </dd>
             </div>
             <div>
-              <dt class="text-[10.5px] text-[color:var(--sf-muted)]">Exact LIT Permit (Returned)</dt>
+              <dt class="text-[10.5px] text-[color:var(--sf-muted)]">Returnable LIT Permit Limit</dt>
               <dd class="sf-mono font-semibold text-[color:var(--sf-cobalt)]">
                 {{ formatLit(stepped.totalPermit) }} LIT
               </dd>
@@ -703,7 +728,7 @@ onBeforeUnmount(() => document.removeEventListener("keydown", onKey));
               Signing Disabled (Preview Mode)
             </template>
             <template v-else-if="phase === 'executing' && stepProgress">
-              Signing Position {{ stepProgress.current }} of {{ stepProgress.total }}...
+              Checking and signing {{ stepProgress.current }} of {{ stepProgress.total }}…
             </template>
             <template v-else>
               Sign &amp; Join{{ positionCount > 1 ? ` (${positionCount} Positions)` : "" }}

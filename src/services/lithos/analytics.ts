@@ -5,17 +5,22 @@
  * Zero Vue, Pinia, or DOM imports — independently testable with `tsx` / Node.
  * All ERG math stays in `bigint` nanoERG until final chart projection.
  */
+import { type LithosBidFlow, lithosFinderBidTick } from "./bidSimulation";
 import type {
   LithosBlockFeeInfo,
   LithosExplorerBoxWithBlock,
   LithosExplorerClient
 } from "./client";
+import { LithosScanError } from "./client";
 import {
   decodeCollateralBox,
   decodeProofOfSpendBox,
+  decodeQueueBox,
   isCollateralBox,
   isProofOfSpendBox,
+  isQueueBox,
   LithosCollateralBox,
+  LithosProofOfSpendBox,
   LithosQueueBox
 } from "./codec";
 import {
@@ -23,13 +28,15 @@ import {
   LITHOS_ASSUMED_NET_BLOCK_REWARD,
   LITHOS_BLOCKS_PER_DAY,
   LITHOS_CLAIM_TX_FEE,
+  LITHOS_COINBASE_LOCK_BLOCKS,
   LITHOS_COLLATERAL_ADDRESS,
   LITHOS_GATE_ADDRESS,
   LITHOS_JOIN_TX_FEE,
   LITHOS_PERMIT_RETURN_ERG,
   LITHOS_PRINCIPAL_FLOOR,
   LITHOS_PRIORITY_FEE_BREAKEVEN,
-  LITHOS_PRIORITY_FEE_SOFT_MIN
+  LITHOS_PRIORITY_FEE_SOFT_MIN,
+  LITHOS_RETIRING_HOLD_BLOCKS
 } from "./contracts";
 
 export const LITHOS_CLEARANCE_DEFAULT_BLOCKS = LITHOS_AGE_PRIORITY_THRESHOLD; // 7,200 (~10 days)
@@ -38,6 +45,7 @@ export const LITHOS_FIXED_REWARD_NANO = LITHOS_ASSUMED_NET_BLOCK_REWARD; // 3.00
 export const LITHOS_FIXED_MARGIN_NANO = LITHOS_ASSUMED_NET_BLOCK_REWARD - LITHOS_PRINCIPAL_FLOOR; // 0.085 ERG
 export const LITHOS_BREAKEVEN_NANO = LITHOS_PRIORITY_FEE_BREAKEVEN; // 0.085 ERG
 export const LITHOS_BID_STEP_NANO = LITHOS_PRIORITY_FEE_SOFT_MIN; // 0.001 ERG
+export const LITHOS_SETTLED_BID_WINDOW_DAYS = 7;
 
 const DAY_MS = 86_400_000;
 const BLOCK_MS = 120_000;
@@ -504,6 +512,12 @@ export function computeClearanceSummary(
 
 // ─── Historical Settled Bids & Daily Block Transaction Fees ──────────────────
 
+interface LithosSettledQueueEntry {
+  readonly joinHeight: number;
+  readonly priorityFeeNano: bigint;
+  readonly permitLit: bigint;
+}
+
 export interface LithosSettledBlockRecord {
   readonly blockId: string;
   readonly txId: string;
@@ -514,6 +528,14 @@ export interface LithosSettledBlockRecord {
   readonly lenderKeyHash: string;
   readonly selectedByClearance: boolean;
   readonly txFeeNano: bigint | null;
+  readonly queuedPosition?: LithosSettledQueueEntry;
+}
+
+export interface LithosSettledBidStats {
+  readonly medianBidNano: bigint | null;
+  readonly bidCount: number;
+  readonly medianAprPct: number | null;
+  readonly aprSampleCount: number;
 }
 
 export interface LithosDailyFeeBucket {
@@ -535,12 +557,16 @@ export interface LithosFeeHistoryReport {
   readonly tipHeight: number;
   readonly tipTimestampMs: number;
   readonly totalLithosBlocks: number;
+  readonly recentLithosBlocks: number;
+  readonly recentRetirementProofs: readonly LithosProofOfSpendBox[];
+  readonly bidFlow: LithosBidFlow;
   readonly matchedPriorityBlocks: number;
   readonly totalSettledPriorityNano: bigint;
   readonly avgSettledPriorityNano: bigint | null;
   readonly txFeeSampledBlocks: number;
   readonly txFeeTotalSampledNano: bigint;
   readonly avgTxFeeNano: bigint | null;
+  readonly recentWeekAvgTxFeeNano: bigint | null;
   readonly medianDailyTxFeeNano: bigint | null;
   readonly busiestDailyTxFeeNano: bigint | null;
   readonly busiestDayKey: string | null;
@@ -550,9 +576,46 @@ export interface LithosFeeHistoryReport {
   readonly clearanceSelectionCount: number;
   readonly avgBidSelectionPriorityNano: bigint | null;
   readonly avgClearanceSelectionPriorityNano: bigint | null;
+  readonly recentSettledBids: LithosSettledBidStats;
   readonly buckets: readonly LithosDailyFeeBucket[];
   readonly txFeesLoading: boolean;
   readonly txFeesComplete: boolean;
+}
+
+function recentSettledBids(records: readonly LithosSettledBlockRecord[], tipHeight: number) {
+  const cutoffHeight = tipHeight - LITHOS_SETTLED_BID_WINDOW_DAYS * LITHOS_BLOCKS_PER_DAY;
+  return records.filter(
+    (r): r is LithosSettledBlockRecord & { queuedPosition: LithosSettledQueueEntry } =>
+      r.height > cutoffHeight &&
+      r.height <= tipHeight &&
+      r.queuedPosition !== undefined &&
+      r.queuedPosition.priorityFeeNano > 0n
+  );
+}
+
+function summarizeSettledBids(
+  records: readonly LithosSettledBlockRecord[],
+  tipHeight: number
+): LithosSettledBidStats {
+  const bids = recentSettledBids(records, tipHeight);
+  const aprs: number[] = [];
+  for (const { queuedPosition, txFeeNano, height } of bids) {
+    if (txFeeNano === null) continue;
+    const cost = LITHOS_PRINCIPAL_FLOOR + queuedPosition.priorityFeeNano + LITHOS_JOIN_TX_FEE;
+    const permitDust = queuedPosition.permitLit > 0n ? LITHOS_PERMIT_RETURN_ERG : 0n;
+    const profit = LITHOS_FIXED_REWARD_NANO + txFeeNano + permitDust - cost - LITHOS_CLAIM_TX_FEE;
+    const cycleBlocks = height - queuedPosition.joinHeight + LITHOS_COINBASE_LOCK_BLOCKS;
+    aprs.push((Number(profit) / Number(cost)) * ((365 * LITHOS_BLOCKS_PER_DAY) / cycleBlocks) * 100);
+  }
+  aprs.sort((a, b) => a - b);
+  const lowerMid = Math.floor((aprs.length - 1) / 2);
+  const upperMid = Math.floor(aprs.length / 2);
+  return {
+    medianBidNano: medianBigInt(bids.map(({ queuedPosition }) => queuedPosition.priorityFeeNano)),
+    bidCount: bids.length,
+    medianAprPct: aprs.length > 0 ? (aprs[lowerMid] + aprs[upperMid]) / 2 : null,
+    aprSampleCount: aprs.length
+  };
 }
 
 function toUtcDayKey(tsMs: number): { readonly dayKey: string; readonly startMs: number } {
@@ -569,10 +632,27 @@ export function buildFeeHistoryReport(params: {
   readonly tipHeight: number;
   readonly tipTimestampMs: number;
   readonly records: readonly LithosSettledBlockRecord[];
+  readonly recentLithosBlocks?: number;
+  readonly recentRetirementProofs?: readonly LithosProofOfSpendBox[];
+  readonly bidFlow?: LithosBidFlow;
+  readonly feeHistorySampleIds?: ReadonlySet<string>;
   readonly txFeesLoading: boolean;
   readonly txFeesComplete: boolean;
 }): LithosFeeHistoryReport {
-  const { windowDays, tipHeight, tipTimestampMs, records, txFeesLoading, txFeesComplete } = params;
+  const {
+    windowDays,
+    tipHeight,
+    tipTimestampMs,
+    records,
+    recentLithosBlocks = records.filter((r) =>
+      r.height > tipHeight - LITHOS_SETTLED_BID_WINDOW_DAYS * LITHOS_BLOCKS_PER_DAY && r.height <= tipHeight
+    ).length,
+    recentRetirementProofs = [],
+    bidFlow = { blocksLastSixHours: 0, blocksLastDay: 0, blocksLastWeek: recentLithosBlocks, joinsLastWeek: [] },
+    feeHistorySampleIds,
+    txFeesLoading,
+    txFeesComplete
+  } = params;
 
   const byDay = new Map<
     string,
@@ -590,6 +670,9 @@ export function buildFeeHistoryReport(params: {
   let totalSettledPriorityNano = 0n;
   let txFeeSampledBlocks = 0;
   let txFeeTotalSampledNano = 0n;
+  let recentFeeSamples = 0;
+  let recentFeeSumNano = 0n;
+  const recentCutoff = tipHeight - LITHOS_SETTLED_BID_WINDOW_DAYS * LITHOS_BLOCKS_PER_DAY;
   let bidSelectionCount = 0;
   let bidSelectionPrioritySum = 0n;
   let clearanceSelectionCount = 0;
@@ -625,11 +708,15 @@ export function buildFeeHistoryReport(params: {
       bidSelectionPrioritySum += r.priorityFeeNano;
     }
 
-    if (r.txFeeNano != null) {
+    if (r.txFeeNano != null && (!feeHistorySampleIds || feeHistorySampleIds.has(r.blockId))) {
       agg.txFeeSampleCount += 1;
       agg.txFeeSumNano += r.txFeeNano;
       txFeeSampledBlocks += 1;
       txFeeTotalSampledNano += r.txFeeNano;
+      if (r.height > recentCutoff && r.height <= tipHeight) {
+        recentFeeSamples++;
+        recentFeeSumNano += r.txFeeNano;
+      }
     }
   }
 
@@ -689,12 +776,16 @@ export function buildFeeHistoryReport(params: {
     tipHeight,
     tipTimestampMs,
     totalLithosBlocks,
+    recentLithosBlocks,
+    recentRetirementProofs,
+    bidFlow,
     matchedPriorityBlocks: totalLithosBlocks,
     totalSettledPriorityNano,
     avgSettledPriorityNano,
     txFeeSampledBlocks,
     txFeeTotalSampledNano,
     avgTxFeeNano,
+    recentWeekAvgTxFeeNano: recentFeeSamples ? recentFeeSumNano / BigInt(recentFeeSamples) : null,
     medianDailyTxFeeNano,
     busiestDailyTxFeeNano,
     busiestDayKey,
@@ -708,6 +799,7 @@ export function buildFeeHistoryReport(params: {
       clearanceSelectionCount > 0
         ? clearanceSelectionPrioritySum / BigInt(clearanceSelectionCount)
         : null,
+    recentSettledBids: summarizeSettledBids(records, tipHeight),
     buckets,
     txFeesLoading,
     txFeesComplete
@@ -769,10 +861,11 @@ export function selectStratifiedBlockSamples(
 
 /**
  * Two-stage Explorer history loader:
- *  - Stage 1 (fast, ~0.8s): Joins Proof-of-Spend boxes (`LITHOS_GATE_ADDRESS`) with spent
+ *  - Stage 1: Joins Proof-of-Spend boxes (`LITHOS_GATE_ADDRESS`) with spent
  *    Collateral boxes (`LITHOS_COLLATERAL_ADDRESS`) on `spentTransactionId === pos.transactionId`
- *    for 100% exact settled priority bids & clearance splits across every Lithos block.
- *  - Stage 2 (cached by immutable `blockId`, ~1–2s): Fetches stratified `/blocks/{blockId}`
+ *    for settled priority bids & clearance splits. Links spent queue boxes to their
+ *    collateral activation for full-cycle settled bid APR.
+ *  - Stage 2 (cached by block ID): Fetches stratified `/blocks/{blockId}`
  *    records per UTC day for exact block timestamps and Ergo transaction fees (`feeNano` on
  *    ErgoScan or summed `LITHOS_MINER_FEE_ERGO_TREE` outputs on Official Explorer).
  */
@@ -790,10 +883,12 @@ export async function loadLithosFeeHistory(params: {
   const minHeight = Math.max(0, tip.height - windowBlocks);
   // Look back further for collateral box creation height since aged boxes can sit up to ~15k blocks before spend
   const collateralMinHeight = Math.max(0, minHeight - LITHOS_CLEARANCE_MAX_BLOCKS - 500);
+  // Queue boxes may predate activation. Bound the lookback and omit unmatched positions from bid stats.
+  const queueMinHeight = Math.max(0, collateralMinHeight - LITHOS_CLEARANCE_MAX_BLOCKS);
 
   const [gateBoxes, collateralBoxes] = await Promise.all([
-    explorer.fetchRecentAddressBoxesWithBlock(LITHOS_GATE_ADDRESS, minHeight, {
-      maxPages: windowDays >= 30 ? 55 : windowDays >= 14 ? 32 : 20,
+    explorer.fetchRecentAddressBoxesWithBlock(LITHOS_GATE_ADDRESS, queueMinHeight, {
+      maxPages: 55,
       signal
     }),
     explorer.fetchRecentAddressBoxesWithBlock(LITHOS_COLLATERAL_ADDRESS, collateralMinHeight, {
@@ -801,6 +896,21 @@ export async function loadLithosFeeHistory(params: {
       signal
     })
   ]);
+
+  const recentCutoff = tip.height - LITHOS_SETTLED_BID_WINDOW_DAYS * LITHOS_BLOCKS_PER_DAY;
+  const joinsLastWeek: number[] = [];
+  const queuesByActivation = new Map<string, LithosQueueBox>();
+  for (const { box } of gateBoxes) {
+    if (!isQueueBox(box)) continue;
+    try {
+      const queue = decodeQueueBox(box);
+      const height = box.settlementHeight || box.creationHeight;
+      if (height > recentCutoff && height <= tip.height) joinsLastWeek.push(lithosFinderBidTick(queue.finderShare));
+      if (box.spentTransactionId) queuesByActivation.set(box.spentTransactionId, queue);
+    } catch {
+      // Ignore malformed historical queue boxes.
+    }
+  }
 
   // Index spent collateral boxes by their spending transaction ID
   const spentByTxId = new Map<string, { readonly collat: LithosCollateralBox; readonly createdAt: number }>();
@@ -820,6 +930,11 @@ export async function loadLithosFeeHistory(params: {
   // Match Proof-of-Spend boxes within the requested block window
   const rawRecords: LithosSettledBlockRecord[] = [];
   const seenPosTx = new Set<string>();
+  const retirementCutoff = tip.height - LITHOS_RETIRING_HOLD_BLOCKS;
+  const recentRetirementProofs: LithosProofOfSpendBox[] = [];
+  let recentLithosBlocks = 0;
+  let blocksLastDay = 0;
+  let blocksLastSixHours = 0;
 
   for (const entry of gateBoxes as readonly LithosExplorerBoxWithBlock[]) {
     if (!isProofOfSpendBox(entry.box)) continue;
@@ -830,17 +945,31 @@ export async function loadLithosFeeHistory(params: {
     } catch {
       continue;
     }
-    if (pos.minedHeight < minHeight) continue;
+    if (pos.minedHeight < minHeight || pos.minedHeight > tip.height) continue;
+    seenPosTx.add(entry.box.transactionId);
+    if (pos.minedHeight > recentCutoff) recentLithosBlocks++;
+    if (pos.minedHeight > tip.height - LITHOS_BLOCKS_PER_DAY) blocksLastDay++;
+    if (pos.minedHeight > tip.height - LITHOS_BLOCKS_PER_DAY / 4) blocksLastSixHours++;
+    if (pos.minedHeight >= retirementCutoff) recentRetirementProofs.push(pos);
 
     const matched = spentByTxId.get(entry.box.transactionId);
     if (!matched) continue;
 
-    seenPosTx.add(entry.box.transactionId);
     const cachedBlock = entry.blockId ? blockFeeCache.get(entry.blockId) : undefined;
     const approxTimestampMs =
       cachedBlock?.timestampMs ??
       tip.timestampMs - Math.max(0, tip.height - pos.minedHeight) * BLOCK_MS;
     const ageAtSpendBlocks = Math.max(0, pos.minedHeight - matched.createdAt);
+    const queue = queuesByActivation.get(matched.collat.box.transactionId);
+    const joinHeight = queue?.box.settlementHeight || queue?.box.creationHeight || 0;
+    const queuedPosition =
+      queue &&
+      queue.lenderKeyHash === matched.collat.lenderKeyHash &&
+      joinHeight > 0 &&
+      joinHeight <= matched.createdAt &&
+      matched.createdAt <= pos.minedHeight
+        ? { joinHeight, priorityFeeNano: queue.priorityFee, permitLit: queue.permitLit }
+        : undefined;
 
     rawRecords.push({
       blockId: entry.blockId,
@@ -851,18 +980,29 @@ export async function loadLithosFeeHistory(params: {
       ageAtSpendBlocks,
       lenderKeyHash: matched.collat.lenderKeyHash,
       selectedByClearance: ageAtSpendBlocks >= LITHOS_CLEARANCE_DEFAULT_BLOCKS,
-      txFeeNano: cachedBlock ? cachedBlock.feeNano : null
+      txFeeNano: cachedBlock ? cachedBlock.feeNano : null,
+      queuedPosition
     });
   }
 
   rawRecords.sort((a, b) => a.height - b.height);
+  const bidFlow = { blocksLastSixHours, blocksLastDay, blocksLastWeek: recentLithosBlocks, joinsLastWeek };
 
-  // Emit Stage 1 immediately (100% exact settled priority bids + clearance breakdown)
+  const perDayCap = windowDays === 7 ? 8 : windowDays === 14 ? 5 : 3;
+  const maxTotal = windowDays === 7 ? 56 : windowDays === 14 ? 70 : 90;
+  const samples = selectStratifiedBlockSamples(rawRecords, perDayCap, maxTotal);
+  const feeHistorySampleIds = new Set(samples.map((r) => r.blockId));
+
+  // Publish bids before the block fee requests finish.
   const stage1 = buildFeeHistoryReport({
     windowDays,
     tipHeight: tip.height,
     tipTimestampMs: tip.timestampMs,
     records: rawRecords,
+    recentLithosBlocks,
+    recentRetirementProofs,
+    bidFlow,
+    feeHistorySampleIds,
     txFeesLoading: rawRecords.length > 0,
     txFeesComplete: rawRecords.length === 0
   });
@@ -870,27 +1010,26 @@ export async function loadLithosFeeHistory(params: {
 
   if (rawRecords.length === 0) return stage1;
 
-  // Stage 2: Stratified block tx-fee sampling (cached by immutable blockId)
-  const perDayCap = windowDays === 7 ? 8 : windowDays === 14 ? 5 : 3;
-  const maxTotal = windowDays === 7 ? 56 : windowDays === 14 ? 70 : 90;
-  const samples = selectStratifiedBlockSamples(rawRecords, perDayCap, maxTotal);
-  const toFetch = samples.filter((s) => s.blockId && !blockFeeCache.has(s.blockId));
+  // Also sample paid bids when floor positions dominate the general fee sample.
+  const bidSamples = selectStratifiedBlockSamples(recentSettledBids(rawRecords, tip.height), 3, 24);
+  const blocksToFetch = new Set([...bidSamples, ...samples].map((r) => r.blockId));
+  const toFetch = Array.from(blocksToFetch).filter((id) => !blockFeeCache.has(id));
 
   const CONCURRENCY = 5;
   let cursor = 0;
+  let rateLimitError: LithosScanError | undefined;
 
   async function worker() {
-    while (cursor < toFetch.length) {
+    while (!rateLimitError && cursor < toFetch.length) {
       if (signal?.aborted) return;
-      const idx = cursor++;
-      const rec = toFetch[idx];
+      const blockId = toFetch[cursor++];
       try {
-        const info = await explorer.fetchBlockFeeInfo(rec.blockId, signal);
+        const info = await explorer.fetchBlockFeeInfo(blockId, signal);
         if (info) {
-          blockFeeCache.set(rec.blockId, info);
+          blockFeeCache.set(blockId, info);
         }
-      } catch {
-        // Isolate single-block failures so partial samples still render cleanly
+      } catch (err) {
+        if (err instanceof LithosScanError && err.status === 429) rateLimitError = err;
       }
     }
   }
@@ -945,9 +1084,14 @@ export async function loadLithosFeeHistory(params: {
     tipHeight: tip.height,
     tipTimestampMs: tip.timestampMs,
     records: enriched,
+    recentLithosBlocks,
+    recentRetirementProofs,
+    bidFlow,
+    feeHistorySampleIds,
     txFeesLoading: false,
-    txFeesComplete: true
+    txFeesComplete: !rateLimitError
   });
   onUpdate?.(finalReport);
+  if (rateLimitError) throw rateLimitError;
   return finalReport;
 }

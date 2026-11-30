@@ -18,11 +18,15 @@
 import type { PendingTx } from "@hergmes/sdk";
 import type { ChainBox } from "../zc/boxes";
 import {
+  assertSameLithosTip,
+  LithosChainHeight,
   LithosConflictError,
   LithosHergmesLiveState,
   LithosHistoricalClient,
   LithosMempoolTx,
+  LithosRefusalError,
   LithosScanError,
+  LithosTipChangedError,
   mapHergmesLithosBox
 } from "./client";
 import {
@@ -122,6 +126,26 @@ export interface LithosMarketSnapshot {
   readonly measuredBlocksPerDay: number | null;
   readonly recentBlocksCount: number;
   readonly recentBlocksWindow: number;
+}
+
+/** An already built Join can only use the same emission input, config and free lender key. */
+export function assertLithosJoinContext(
+  reviewed: LithosMarketSnapshot,
+  live: LithosMarketSnapshot,
+  lenderKeyHash: string
+): void {
+  if (!live.pinsValid || !live.completenessOk || live.mempoolFork) {
+    throw new LithosConflictError(live.joinBlockReason || "The live Join state could not be verified.");
+  }
+  const exclusion = live.excludedKeys.get(lenderKeyHash);
+  if (exclusion) {
+    throw new LithosRefusalError(`The lender key is no longer free (${exclusion.detail}). Choose a free address.`);
+  }
+  if (live.sourceMode !== reviewed.sourceMode ||
+      live.tipEmission.box.boxId !== reviewed.tipEmission.box.boxId ||
+      live.config.box.boxId !== reviewed.config.box.boxId) {
+    throw new LithosConflictError("The emission or configuration changed during Join. Review the updated quote.");
+  }
 }
 
 function addExclusion(
@@ -627,6 +651,40 @@ export interface LithosScanOptions {
   readonly signal?: AbortSignal;
 }
 
+function readHergmesTip(state: LithosHergmesLiveState): LithosChainHeight {
+  if (state.phase !== "live" || !state.tip) {
+    throw new LithosScanError(`Hergmes Lithos stream is not live (phase=${state.phase}).`);
+  }
+  return { height: state.tip.height, blockId: state.tip.headerId.toLowerCase() };
+}
+
+function assembleHergmesSnapshot(
+  state: LithosHergmesLiveState,
+  tip: LithosChainHeight,
+  history: Pick<RawLithosProtocolState, "explorerHeight" | "explorerError" | "historicalGateBoxes" | "rateWindowBlocks">
+): LithosMarketSnapshot {
+  return assembleLithosSnapshot({
+    sourceMode: "hergmes+explorer",
+    ...tip,
+    ...history,
+    confirmedGuardBoxes: state.guardConfirmed,
+    confirmedConfigBoxes: state.configConfirmed,
+    confirmedGateBoxes: state.gateConfirmed,
+    confirmedCollateralBoxes: state.collateralConfirmed,
+    mempoolTxs: mergeHergmesPendingTxs(state.guardPending, state.gatePending, state.collateralPending)
+  });
+}
+
+/** Assemble the browsing view from the relay alone. The missing history keeps joinSafe false. */
+export function assembleLithosMarketFromHergmes(state: LithosHergmesLiveState): LithosMarketSnapshot {
+  return assembleHergmesSnapshot(state, readHergmesTip(state), {
+    explorerHeight: null,
+    explorerError: null,
+    historicalGateBoxes: [],
+    rateWindowBlocks: 0
+  });
+}
+
 /**
  * Primary hybrid scan: live confirmed + mempool state from Hergmes (4 protocol keys)
  * paired with Explorer API v1 for the 50-block retiring hold and block rate `L`.
@@ -636,19 +694,12 @@ export async function scanLithosViaHergmesAndExplorer(
   explorer: LithosHistoricalClient,
   options: LithosScanOptions = {}
 ): Promise<LithosMarketSnapshot> {
-  if (hergmesState.phase !== "live" || !hergmesState.tip) {
-    throw new LithosScanError(
-      `Hergmes Lithos stream is not live (phase=${hergmesState.phase}).`
-    );
-  }
-
-  const height = hergmesState.tip.height;
-  const blockId = hergmesState.tip.headerId.toLowerCase();
+  const tip = readHergmesTip(hergmesState);
   const rateWindow = Math.max(
     LITHOS_RETIRING_HOLD_BLOCKS,
     options.rateWindowBlocks ?? DEFAULT_RATE_WINDOW_BLOCKS
   );
-  const minHeight = Math.max(0, height - rateWindow);
+  const minHeight = Math.max(0, tip.height - rateWindow);
 
   let explorerHeight: number | null = null;
   let historicalGateBoxes: readonly ChainBox[] = [];
@@ -656,31 +707,24 @@ export async function scanLithosViaHergmesAndExplorer(
 
   try {
     const hist = await explorer.fetchRecentGateBoxes(minHeight, options.signal);
+    if (options.strictJoinSafety) assertSameLithosTip(tip, hist);
     explorerHeight = hist.height;
     historicalGateBoxes = hist.boxes;
   } catch (err) {
-    if (options.signal?.aborted) throw err;
+    if (options.signal?.aborted || (options.strictJoinSafety && err instanceof LithosTipChangedError)) throw err;
     explorerError = err instanceof Error ? err.message : "Explorer retiring-hold scan failed.";
     if (options.strictJoinSafety) {
-      throw new LithosScanError(`50-block retiring-key hold scan failed: ${explorerError}`, 0, err);
+      throw new LithosScanError(
+        `50-block retiring-key hold scan failed: ${explorerError}`,
+        err instanceof LithosScanError ? err.status : 0,
+        err
+      );
     }
   }
 
-  const snapshot = assembleLithosSnapshot({
-    sourceMode: "hergmes+explorer",
-    height,
-    blockId,
+  const snapshot = assembleHergmesSnapshot(hergmesState, tip, {
     explorerHeight,
     explorerError,
-    confirmedGuardBoxes: hergmesState.guardConfirmed,
-    confirmedConfigBoxes: hergmesState.configConfirmed,
-    confirmedGateBoxes: hergmesState.gateConfirmed,
-    confirmedCollateralBoxes: hergmesState.collateralConfirmed,
-    mempoolTxs: mergeHergmesPendingTxs(
-      hergmesState.guardPending,
-      hergmesState.gatePending,
-      hergmesState.collateralPending
-    ),
     historicalGateBoxes,
     rateWindowBlocks: rateWindow
   });
@@ -695,11 +739,27 @@ export async function scanLithosViaHergmesAndExplorer(
 /**
  * Pure single-source Explorer API v1 scan (used as fallback when Hergmes is offline
  * or when the user chooses Explorer-only mode). Strictly brackets every read with
- * `heightBefore === heightAfter` (§4.4 Rule 3).
+ * matching height and block IDs before and after the scan (§4.4 Rule 3).
  */
 export async function scanLithosViaExplorerOnly(
   explorer: LithosHistoricalClient,
   options: LithosScanOptions = {}
+): Promise<LithosMarketSnapshot> {
+  return scanExplorerSnapshot(explorer, options, true);
+}
+
+/** Browse the confirmed and pending book without scanning historical gate boxes. */
+export async function scanLithosMarketViaExplorer(
+  explorer: LithosHistoricalClient,
+  signal?: AbortSignal
+): Promise<LithosMarketSnapshot> {
+  return scanExplorerSnapshot(explorer, { signal }, false);
+}
+
+async function scanExplorerSnapshot(
+  explorer: LithosHistoricalClient,
+  options: LithosScanOptions,
+  includeHistory: boolean
 ): Promise<LithosMarketSnapshot> {
   const signal = options.signal;
   const rateWindow = Math.max(
@@ -710,22 +770,18 @@ export async function scanLithosViaExplorerOnly(
   const hBefore = await explorer.fetchHeight(signal);
   const minHeight = Math.max(0, hBefore.height - rateWindow);
 
-  const [emissionBoxes, configBoxes, queueTokenBoxes, collatTokenBoxes, mempoolTxs, hist] =
+  const [emissionBoxes, configBoxes, queueTokenBoxes, collatTokenBoxes, mempoolTxs, history] =
     await Promise.all([
       explorer.fetchUnspentByTokenIdExhaustive(LITHOS_EMISSION_NFT, signal),
       explorer.fetchUnspentByTokenIdExhaustive(LITHOS_CONFIG_NFT, signal),
       explorer.fetchUnspentByTokenIdExhaustive(LITHOS_QUEUE_TOKEN_ID, signal),
       explorer.fetchUnspentByTokenIdExhaustive(LITHOS_COLLATERAL_TOKEN_ID, signal),
       explorer.fetchGuardMempoolTxs(signal),
-      explorer.fetchRecentGateBoxes(minHeight, signal)
+      includeHistory ? explorer.fetchGateHistory(minHeight, signal) : []
     ]);
 
   const hAfter = await explorer.fetchHeight(signal);
-  if (hAfter.height !== hBefore.height || hist.height !== hBefore.height) {
-    throw new LithosConflictError(
-      `Chain height changed during Explorer scan (${hBefore.height} → ${hAfter.height}). Rescanning required.`
-    );
-  }
+  assertSameLithosTip(hBefore, hAfter);
 
   // Merge confirmed gate boxes (queue boxes from queueToken query + PoS boxes from collatToken query)
   const gateMap = new Map<string, ChainBox>();
@@ -741,15 +797,15 @@ export async function scanLithosViaExplorerOnly(
     sourceMode: "explorer",
     height: hAfter.height,
     blockId: hAfter.blockId,
-    explorerHeight: hist.height,
+    explorerHeight: includeHistory ? hAfter.height : null,
     explorerError: null,
     confirmedGuardBoxes: emissionBoxes,
     confirmedConfigBoxes: configBoxes,
     confirmedGateBoxes: Array.from(gateMap.values()),
     confirmedCollateralBoxes: collateralBoxes,
     mempoolTxs,
-    historicalGateBoxes: hist.boxes,
-    rateWindowBlocks: rateWindow
+    historicalGateBoxes: history,
+    rateWindowBlocks: includeHistory ? rateWindow : 0
   });
 
   if (options.strictJoinSafety && !snapshot.joinSafe) {

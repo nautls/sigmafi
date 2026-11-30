@@ -203,6 +203,24 @@ export interface LithosChainHeight {
   readonly blockId: string;
 }
 
+export class LithosTipChangedError extends LithosConflictError {
+  constructor(message: string) {
+    super(message);
+    this.name = "LithosTipChangedError";
+  }
+}
+
+export function assertSameLithosTip(before: LithosChainHeight, after: LithosChainHeight): void {
+  if (!/^[0-9a-f]{64}$/.test(before.blockId) || !/^[0-9a-f]{64}$/.test(after.blockId)) {
+    throw new LithosScanError("Could not verify the chain tip block ID.");
+  }
+  if (before.height !== after.height || before.blockId !== after.blockId) {
+    throw new LithosTipChangedError(
+      `Chain tip changed or sources disagree (#${before.height} ${before.blockId.slice(0, 8)} to #${after.height} ${after.blockId.slice(0, 8)}). Retry the scan.`
+    );
+  }
+}
+
 /**
  * Quotes raw JSON integer literals for nanoERG and token amount fields before
  * `JSON.parse` so values near `Long.MAX` (`9223372036854775807`) never lose precision.
@@ -353,6 +371,8 @@ export interface LithosHistoricalClient {
     minHeight: number,
     signal?: AbortSignal
   ): Promise<{ readonly height: number; readonly blockId: string; readonly boxes: readonly ChainBox[] }>;
+  /** Gate history for callers already bracketing all reads with their own tip checks. */
+  fetchGateHistory(minHeight: number, signal?: AbortSignal): Promise<readonly ChainBox[]>;
   fetchUnspentByTokenIdExhaustive(tokenId: string, signal?: AbortSignal): Promise<ChainBox[]>;
   fetchGuardMempoolTxs(signal?: AbortSignal): Promise<LithosMempoolTx[]>;
   fetchBoxById(boxId: string, signal?: AbortSignal): Promise<ChainBox | null>;
@@ -378,7 +398,8 @@ export class LithosExplorerClient implements LithosHistoricalClient {
   private async getJson<T>(
     path: string,
     signal?: AbortSignal,
-    allowNotFound = false
+    allowNotFound = false,
+    cache?: RequestCache
   ): Promise<T | null> {
     const url = `${this.endpoint}${path}`;
     const timeout = withTimeoutSignal(signal, REQUEST_TIMEOUT_MS);
@@ -387,6 +408,7 @@ export class LithosExplorerClient implements LithosHistoricalClient {
       res = await fetch(url, {
         method: "GET",
         headers: { Accept: "application/json" },
+        cache,
         signal: timeout.signal
       });
     } catch (err) {
@@ -424,8 +446,11 @@ export class LithosExplorerClient implements LithosHistoricalClient {
 
   async fetchHeight(signal?: AbortSignal): Promise<LithosChainHeight> {
     const info =
-      (await this.getJson<ExplorerInfo>("/info", signal).catch(() => null)) ??
-      (await this.getJson<ExplorerInfo>("/networkState", signal));
+      (await this.getJson<ExplorerInfo>("/info", signal, false, "no-store").catch((err) => {
+        if (signal?.aborted || (err instanceof LithosScanError && err.status === 429)) throw err;
+        return null;
+      })) ??
+      (await this.getJson<ExplorerInfo>("/networkState", signal, false, "no-store"));
 
     const height = Number(info?.height ?? info?.fullHeight ?? 0);
     if (!Number.isInteger(height) || height <= 0) {
@@ -550,6 +575,13 @@ export class LithosExplorerClient implements LithosHistoricalClient {
     signal?: AbortSignal
   ): Promise<{ readonly height: number; readonly blockId: string; readonly boxes: readonly ChainBox[] }> {
     const hBefore = await this.fetchHeight(signal);
+    const boxes = await this.fetchGateHistory(minHeight, signal);
+    const hAfter = await this.fetchHeight(signal);
+    assertSameLithosTip(hBefore, hAfter);
+    return { ...hAfter, boxes };
+  }
+
+  async fetchGateHistory(minHeight: number, signal?: AbortSignal): Promise<readonly ChainBox[]> {
     const stopBelow = Math.max(0, minHeight - 60);
     const basePath = `/boxes/byAddress/${encodeURIComponent(LITHOS_GATE_ADDRESS)}`;
 
@@ -561,12 +593,30 @@ export class LithosExplorerClient implements LithosHistoricalClient {
       throw new LithosScanError("Malformed historical gate-box page from Explorer.", 502);
     }
 
-    const total = Number(firstPage.total ?? firstPage.items.length);
+    const total = firstPage.total == null ? NaN : Number(firstPage.total);
+    if (!Number.isSafeInteger(total) || total < 0 || firstPage.items.length !== Math.min(total, EXPLORER_MAX_PAGE_SIZE)) {
+      throw new LithosScanError("Incomplete initial gate history page from Explorer.", 502);
+    }
+
+    const readPage = async (offset: number, limit: number): Promise<readonly ExplorerRawBox[]> => {
+      const page = await this.getJson<ExplorerPage<ExplorerRawBox>>(
+        `${basePath}?offset=${offset}&limit=${limit}`,
+        signal
+      );
+      if (!page || !Array.isArray(page.items) || Number(page.total) !== total ||
+          page.items.length !== Math.min(limit, total - offset)) {
+        throw new LithosScanError("Incomplete or changing gate history page from Explorer.", 502);
+      }
+      return page.items;
+    };
     const collected = new Map<string, ChainBox>();
     const addPage = (rows: readonly ExplorerRawBox[]): number => {
       let maxH = 0;
       for (const r of rows) {
         const b = mapExplorerBox(r);
+        if (collected.has(b.boxId)) {
+          throw new LithosScanError("Overlapping gate history pages from Explorer.", 502);
+        }
         collected.set(b.boxId, b);
         const eff = Math.max(b.settlementHeight, b.creationHeight);
         if (eff > maxH) maxH = eff;
@@ -574,24 +624,18 @@ export class LithosExplorerClient implements LithosHistoricalClient {
       return maxH;
     };
 
-    if (total <= EXPLORER_MAX_PAGE_SIZE || firstPage.items.length < EXPLORER_MAX_PAGE_SIZE) {
+    if (total <= EXPLORER_MAX_PAGE_SIZE) {
       addPage(firstPage.items);
     } else {
       // Probe tail page to detect descending (ErgoScan) vs ascending (api.ergoplatform.com)
       const tailOffset = Math.max(0, total - EXPLORER_MAX_PAGE_SIZE);
-      const tailPage = await this.getJson<ExplorerPage<ExplorerRawBox>>(
-        `${basePath}?offset=${tailOffset}&limit=${EXPLORER_MAX_PAGE_SIZE}`,
-        signal
-      );
-      if (!tailPage || !Array.isArray(tailPage.items)) {
-        throw new LithosScanError("Malformed historical gate tail page from Explorer.", 502);
-      }
+      const tailRows = await readPage(tailOffset, EXPLORER_MAX_PAGE_SIZE);
 
       const headMaxH = firstPage.items.reduce(
         (m, r) => Math.max(m, Number(r.settlementHeight ?? r.creationHeight ?? 0)),
         0
       );
-      const tailMaxH = tailPage.items.reduce(
+      const tailMaxH = tailRows.reduce(
         (m, r) => Math.max(m, Number(r.settlementHeight ?? r.creationHeight ?? 0)),
         0
       );
@@ -601,51 +645,23 @@ export class LithosExplorerClient implements LithosHistoricalClient {
         let pageMax = addPage(firstPage.items);
         let offset = EXPLORER_MAX_PAGE_SIZE;
         while (pageMax >= stopBelow && offset < total) {
-          const page = await this.getJson<ExplorerPage<ExplorerRawBox>>(
-            `${basePath}?offset=${offset}&limit=${EXPLORER_MAX_PAGE_SIZE}`,
-            signal
-          );
-          if (!page || !Array.isArray(page.items)) {
-            throw new LithosScanError("Malformed historical gate page from Explorer.", 502);
-          }
-          if (page.items.length === 0) break;
-          pageMax = addPage(page.items);
-          if (page.items.length < EXPLORER_MAX_PAGE_SIZE) break;
+          pageMax = addPage(await readPage(offset, EXPLORER_MAX_PAGE_SIZE));
           offset += EXPLORER_MAX_PAGE_SIZE;
         }
       } else {
         // Ascending order (newest at end — e.g. api.ergoplatform.com)
-        let pageMax = addPage(tailPage.items);
+        let pageMax = addPage(tailRows);
         let nextEnd = tailOffset;
         while (pageMax >= stopBelow && nextEnd > 0) {
           const nextOffset = Math.max(0, nextEnd - EXPLORER_MAX_PAGE_SIZE);
           const nextLimit = nextEnd - nextOffset;
-          const page = await this.getJson<ExplorerPage<ExplorerRawBox>>(
-            `${basePath}?offset=${nextOffset}&limit=${nextLimit}`,
-            signal
-          );
-          if (!page || !Array.isArray(page.items)) {
-            throw new LithosScanError("Malformed historical gate page from Explorer.", 502);
-          }
-          if (page.items.length === 0) break;
-          pageMax = addPage(page.items);
+          pageMax = addPage(await readPage(nextOffset, nextLimit));
           nextEnd = nextOffset;
         }
       }
     }
 
-    const hAfter = await this.fetchHeight(signal);
-    if (hAfter.height !== hBefore.height) {
-      throw new LithosConflictError(
-        `Explorer height moved during historical scan (${hBefore.height} → ${hAfter.height}). Retry scan.`
-      );
-    }
-
-    return {
-      height: hAfter.height,
-      blockId: hAfter.blockId,
-      boxes: Array.from(collected.values())
-    };
+    return Array.from(collected.values());
   }
 
   /**
