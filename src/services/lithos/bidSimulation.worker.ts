@@ -1,10 +1,8 @@
-import { type LithosBidBook, recommendLithosBid } from "./bidSimulation";
+import { estimateLithosBid, type LithosBidSimulationRequest, recommendLithosBid } from "./bidSimulation";
 
-self.addEventListener("message", (event: MessageEvent<{
-  book: LithosBidBook;
-  blockFees: bigint;
-  hasPermit: boolean;
-}>) => {
-  const { book, blockFees, hasPermit } = event.data;
-  self.postMessage(recommendLithosBid(book, blockFees, hasPermit));
+self.addEventListener("message", ({ data }: MessageEvent<LithosBidSimulationRequest>) => {
+  const { book, blockFees, hasPermit } = data;
+  self.postMessage(data.kind === "estimate"
+    ? estimateLithosBid(book, data.bidNano, blockFees, hasPermit)
+    : recommendLithosBid(book, blockFees, hasPermit));
 });

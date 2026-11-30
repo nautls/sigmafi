@@ -82,12 +82,27 @@ export interface LithosBidEstimate {
   readonly settledFraction: number;
 }
 
-export interface LithosBidRecommendation extends LithosBidEstimate {
+export interface LithosBidQuote extends LithosBidEstimate {
   readonly bidNano: bigint;
+  readonly expectedAprPct: number | null;
+  readonly medianCycleDays: number | null;
+  readonly p90CycleDays: number | null;
+}
+
+export interface LithosBidRecommendation extends LithosBidQuote {
   readonly expectedAprPct: number;
   readonly medianCycleDays: number;
   readonly p90CycleDays: number;
 }
+
+export type LithosBidSimulationRequest = {
+  readonly book: LithosBidBook;
+  readonly blockFees: bigint;
+  readonly hasPermit: boolean;
+} & (
+  | { readonly kind: "recommend" }
+  | { readonly kind: "estimate"; readonly bidNano: bigint }
+);
 
 const BID_STEP = LITHOS_PRIORITY_FEE_SOFT_MIN;
 const MAX_PROJECTION_BLOCKS = 45 * LITHOS_BLOCKS_PER_DAY;
@@ -263,15 +278,56 @@ export function simulateLithosBids(
   });
 }
 
+const BID_BASE_COST = LITHOS_PRINCIPAL_FLOOR + LITHOS_JOIN_TX_FEE;
+
+function returnBeforeBid(blockFees: bigint, hasPermit: boolean): bigint {
+  const permitReturn = hasPermit ? LITHOS_PERMIT_RETURN_ERG : 0n;
+  return LITHOS_ASSUMED_NET_BLOCK_REWARD + blockFees + permitReturn - BID_BASE_COST - LITHOS_CLAIM_TX_FEE;
+}
+
+function quoteBidWithinHorizon(
+  estimate: LithosBidEstimate,
+  bidNano: bigint,
+  beforeBid: bigint
+): LithosBidRecommendation | null {
+  if (estimate.medianSettleBlocks === null || estimate.p90SettleBlocks === null) return null;
+  const roi = Number(beforeBid - bidNano) / Number(BID_BASE_COST + bidNano);
+  return {
+    ...estimate,
+    bidNano,
+    expectedAprPct: roi * (365 * LITHOS_BLOCKS_PER_DAY / estimate.meanCycleBlocks) * 100,
+    medianCycleDays: (estimate.medianSettleBlocks + LITHOS_COINBASE_LOCK_BLOCKS) / LITHOS_BLOCKS_PER_DAY,
+    p90CycleDays: (estimate.p90SettleBlocks + LITHOS_COINBASE_LOCK_BLOCKS) / LITHOS_BLOCKS_PER_DAY
+  };
+}
+
+export function estimateLithosBid(
+  book: LithosBidBook,
+  bidNano: bigint,
+  blockFees: bigint,
+  hasPermit: boolean,
+  options?: LithosBidSimulationOptions
+): LithosBidQuote | null {
+  if (bidNano < 0n) return null;
+  const [estimate] = simulateLithosBids(book, [lithosBidTick(bidNano)], options);
+  if (!estimate) return null;
+  return quoteBidWithinHorizon(estimate, bidNano, returnBeforeBid(blockFees, hasPermit)) ?? {
+    ...estimate,
+    bidNano,
+    expectedAprPct: null,
+    medianCycleDays: estimate.medianSettleBlocks === null ? null :
+      (estimate.medianSettleBlocks + LITHOS_COINBASE_LOCK_BLOCKS) / LITHOS_BLOCKS_PER_DAY,
+    p90CycleDays: null
+  };
+}
+
 export function recommendLithosBid(
   book: LithosBidBook,
   blockFees: bigint,
   hasPermit: boolean,
   options?: LithosBidSimulationOptions
 ): LithosBidRecommendation | null {
-  const baseCost = LITHOS_PRINCIPAL_FLOOR + LITHOS_JOIN_TX_FEE;
-  const permitReturn = hasPermit ? LITHOS_PERMIT_RETURN_ERG : 0n;
-  const beforeBid = LITHOS_ASSUMED_NET_BLOCK_REWARD + blockFees + permitReturn - baseCost - LITHOS_CLAIM_TX_FEE;
+  const beforeBid = returnBeforeBid(blockFees, hasPermit);
   if (beforeBid <= 0n) return null;
 
   const maxTick = lithosBidTick(beforeBid - 1n);
@@ -286,19 +342,8 @@ export function recommendLithosBid(
   const estimates = simulateLithosBids(book, candidates, options);
   let best: LithosBidRecommendation | null = null;
   for (const estimate of estimates) {
-    if (estimate.medianSettleBlocks === null || estimate.p90SettleBlocks === null) continue;
-    const bidNano = BigInt(estimate.bidTick) * BID_STEP;
-    const roi = Number(beforeBid - bidNano) / Number(baseCost + bidNano);
-    const expectedAprPct = roi * (365 * LITHOS_BLOCKS_PER_DAY / estimate.meanCycleBlocks) * 100;
-    if (!best || expectedAprPct > best.expectedAprPct) {
-      best = {
-        ...estimate,
-        bidNano,
-        expectedAprPct,
-        medianCycleDays: (estimate.medianSettleBlocks + LITHOS_COINBASE_LOCK_BLOCKS) / LITHOS_BLOCKS_PER_DAY,
-        p90CycleDays: (estimate.p90SettleBlocks + LITHOS_COINBASE_LOCK_BLOCKS) / LITHOS_BLOCKS_PER_DAY
-      };
-    }
+    const quote = quoteBidWithinHorizon(estimate, BigInt(estimate.bidTick) * BID_STEP, beforeBid);
+    if (quote && (!best || quote.expectedAprPct > best.expectedAprPct)) best = quote;
   }
   return best;
 }

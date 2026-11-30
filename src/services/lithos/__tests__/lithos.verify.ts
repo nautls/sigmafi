@@ -31,7 +31,7 @@ import { blake2b256, hex } from "@fleet-sdk/crypto";
 import { SByte, SColl, SInt, SLong } from "@fleet-sdk/serializer";
 import type { ChainBox } from "../../zc/boxes";
 import { indexWalletAddresses } from "../../zc/tx/funding";
-import { type LithosBidBook, recommendLithosBid, simulateLithosBids } from "../bidSimulation";
+import { estimateLithosBid, type LithosBidBook, recommendLithosBid, simulateLithosBids } from "../bidSimulation";
 import {
   affordableBidNano,
   assembleLithosMarketFromHergmes,
@@ -1132,6 +1132,11 @@ async function run() {
     const floor = recommendLithosBid(book, 0n, true, { seed: 5 });
     assert.equal(floor?.bidNano, 0n, "Paying cannot improve the cycle with a free slot and no competition");
     assert.equal(floor?.medianSettleBlocks, 2, "A new collateral position must activate before selection");
+    assert.equal(estimateLithosBid(book, 0n, 0n, true, { seed: 5 })?.expectedAprPct, floor?.expectedAprPct);
+    const bid = estimateLithosBid(book, 85_100_000n, 0n, true, { seed: 5 });
+    assert.equal(bid?.bidNano, 85_100_000n, "Quote the exact fee even when ranking uses whole ticks");
+    assert.equal(bid?.medianCycleDays, 722 / 720, "Cycle includes the coinbase lock");
+    assert.ok(bid?.expectedAprPct != null && bid.expectedAprPct < 0, "Allow negative APR on a manual bid");
 
     const clearance = simulateLithosBids({
       ...book,
@@ -1157,6 +1162,9 @@ async function run() {
       queue: [{ key: "queued-ahead", bidTick: 100 }] };
     assert.equal(recommendLithosBid(unaffordable, 0n, true, { seed: 13 })?.bidNano, 0n);
     assert.equal(recommendLithosBid({ ...book, blocksPerDay: 0 }, 0n, false), null);
+    const beyondHorizon = estimateLithosBid({ ...book, blocksPerDay: 0.000_001 }, 0n, 0n, false, { seed: 5 });
+    assert.equal(beyondHorizon?.medianCycleDays, null);
+    assert.equal(beyondHorizon?.expectedAprPct, null);
   });
 
   const nodeProc = (
