@@ -33,6 +33,7 @@ import type { ChainBox } from "../../zc/boxes";
 import { indexWalletAddresses } from "../../zc/tx/funding";
 import {
   affordableBidNano,
+  assembleLithosMarketFromHergmes,
   assembleLithosSnapshot,
   assertSignedJoinExtensionOrder,
   buildFeeHistoryReport,
@@ -78,10 +79,13 @@ import {
   LithosConflictError,
   LithosExplorerBoxWithBlock,
   LithosExplorerClient,
+  LithosHergmesLiveState,
   LithosHergmesStream,
   LithosInvariantError,
   LithosMempoolTx,
   LithosRefusalError,
+  LithosScanError,
+  LithosTipChangedError,
   loadLithosFeeHistory,
   medianBigInt,
   minerRewardAddressFromPubKey,
@@ -89,6 +93,8 @@ import {
   p2pkAddressFromPubKey,
   parseBigIntSafeJson,
   pickFreeWalletKeys,
+  scanLithosMarketViaExplorer,
+  scanLithosViaExplorerOnly,
   scanLithosViaHergmesAndExplorer,
   selectStratifiedBlockSamples,
   verifyPinnedConstants
@@ -440,6 +446,95 @@ async function run() {
     assert.ok(!snap.excludedKeys.has(kFree1.keyHash), "Fresh key is free");
     assert.equal(snap.recentBlocksCount, 3, "3 PoS boxes counted in rate window");
     assert.ok(snap.measuredBlocksPerDay !== null && snap.measuredBlocksPerDay > 0);
+  });
+
+  await test("Explorer browsing skips history while Join reads it under one tip bracket", async () => {
+    const raw = baseRawState();
+    const explorer = new LithosExplorerClient();
+    let tipReads = 0;
+    let historyReads = 0;
+    let afterBlockId = raw.blockId;
+    explorer.fetchHeight = async () => ({
+      height: raw.height,
+      blockId: tipReads++ % 2 === 0 ? raw.blockId : afterBlockId
+    });
+    const unspent = new Map([
+      [LITHOS_EMISSION_NFT, raw.confirmedGuardBoxes],
+      [LITHOS_CONFIG_NFT, raw.confirmedConfigBoxes],
+      [LITHOS_QUEUE_TOKEN_ID, [raw.confirmedGateBoxes[0]]],
+      [LITHOS_COLLATERAL_TOKEN_ID, [...raw.confirmedCollateralBoxes, raw.confirmedGateBoxes[1]]]
+    ]);
+    explorer.fetchUnspentByTokenIdExhaustive = async (tokenId) => unspent.get(tokenId) ?? [];
+    explorer.fetchGuardMempoolTxs = async () => [];
+    explorer.fetchGateHistory = async () => {
+      historyReads++;
+      return raw.historicalGateBoxes;
+    };
+
+    const market = await scanLithosMarketViaExplorer(explorer);
+    assert.equal(tipReads, 2);
+    assert.equal(historyReads, 0);
+    assert.equal(market.completenessOk, true);
+    assert.equal(market.joinSafe, false, "A browse snapshot cannot authorize a Join");
+
+    const strictOptions = { strictJoinSafety: true, rateWindowBlocks: 60 };
+    const signing = await scanLithosViaExplorerOnly(explorer, strictOptions);
+    assert.equal(tipReads, 4, "The strict Explorer scan uses a single tip bracket");
+    assert.equal(historyReads, 1);
+    assert.equal(signing.joinSafe, true);
+    assert.ok(signing.excludedKeys.has(kRetiredRecent.keyHash), "Include recently spent PoS boxes");
+
+    afterBlockId = makeHexId(1_001);
+    const failure = await scanLithosViaExplorerOnly(explorer, strictOptions).catch((error) => error);
+    assert.ok(failure instanceof LithosTipChangedError, "Reject a same-height reorg before signing");
+  });
+
+  await test("Hergmes book remains browseable without history while strict Join requires the same chain tip", async () => {
+    const raw = baseRawState();
+    const state: LithosHergmesLiveState = {
+      phase: "live",
+      tip: { height: raw.height, headerId: raw.blockId },
+      error: null,
+      guardConfirmed: raw.confirmedGuardBoxes,
+      gateConfirmed: raw.confirmedGateBoxes,
+      collateralConfirmed: raw.confirmedCollateralBoxes,
+      configConfirmed: raw.confirmedConfigBoxes,
+      guardPending: [],
+      gatePending: [],
+      collateralPending: []
+    };
+    const market = assembleLithosMarketFromHergmes(state);
+    assert.equal(market.completenessOk, true);
+    assert.equal(market.joinSafe, false);
+    assert.equal(market.measuredBlocksPerDay, null);
+
+    const explorer = new LithosExplorerClient();
+    const history = { height: raw.height, blockId: raw.blockId, boxes: raw.historicalGateBoxes };
+    explorer.fetchRecentGateBoxes = async () => history;
+    const strictOptions = { strictJoinSafety: true, rateWindowBlocks: 60 };
+    const signing = await scanLithosViaHergmesAndExplorer(state, explorer, strictOptions);
+    assert.equal(signing.joinSafe, true);
+    assert.ok(signing.excludedKeys.has(kRetiredRecent.keyHash));
+
+    explorer.fetchRecentGateBoxes = async () => ({ ...history, blockId: makeHexId(1_002) });
+    const failure = await scanLithosViaHergmesAndExplorer(state, explorer, strictOptions).catch((error) => error);
+    assert.ok(failure instanceof LithosTipChangedError, "Reject an explorer on a different fork at the same height");
+  });
+
+  await test("Explorer tip lookup does not call a fallback endpoint when rate-limited", async () => {
+    const fetchOriginal = globalThis.fetch;
+    let reads = 0;
+    globalThis.fetch = async () => {
+      reads++;
+      return new Response("Too many requests", { status: 429 });
+    };
+    try {
+      const failure = await new LithosExplorerClient().fetchHeight().catch((error) => error);
+      assert.ok(failure instanceof LithosScanError && failure.status === 429);
+      assert.equal(reads, 1);
+    } finally {
+      globalThis.fetch = fetchOriginal;
+    }
   });
 
   await test("6. Scanner fails closed on governance R5 change, incomplete queue, mempool fork, and Explorer lag", () => {
@@ -1011,6 +1106,8 @@ async function run() {
       }
     });
     assert.equal(bidAprs[0], null, "The bid preset is available before block fees");
+    assert.equal(report.recentLithosBlocks, 4, "The block rate still uses the seven-day window on a 14-day report");
+    assert.equal(report.recentRetirementProofs.length, 4);
     assert.equal(report.recentSettledBids.bidCount, 3, "Include only positive bids inside the last 5,040 blocks");
     assert.equal(report.recentSettledBids.aprSampleCount, 2, "An unavailable fee is different from zero fees");
     const bidApr = (0.089 / 2.919) * (365 / 2) * 100;

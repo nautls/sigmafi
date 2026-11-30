@@ -10,7 +10,7 @@ import {
   RefreshCwIcon,
   SlidersIcon
 } from "@zhuowenli/vue-feather-icons";
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import LithosClearanceChart from "./components/LithosClearanceChart.vue";
 import LithosFeeBookPanel from "./components/LithosFeeBookPanel.vue";
 import LithosJoinModal from "./components/LithosJoinModal.vue";
@@ -52,20 +52,20 @@ const refreshingWallet = ref<boolean>(false);
 
 onMounted(() => {
   lithos.start();
-  void lithos.refreshFeeHistory();
 });
 
 onBeforeUnmount(() => {
   lithos.stop();
 });
 
-watch(activeTab, (tab) => {
-  if (tab === "feebook" || tab === "revenue") {
-    void lithos.refreshFeeHistory();
-  }
-});
-
 const snap = computed(() => lithos.snapshot);
+const marketChecksFailed = computed(() => {
+  const book = snap.value;
+  return book && (!book.pinsValid || !book.completenessOk || book.mempoolFork);
+});
+const marketUpdatedAt = computed(() => snap.value && new Date(snap.value.scannedAt).toLocaleString(undefined, {
+  month: "short", day: "numeric", hour: "numeric", minute: "2-digit"
+}));
 
 const priorityFeeNanoErg = computed<bigint>(() => {
   const clean = priorityFeeErgInput.value.trim();
@@ -154,7 +154,7 @@ const walletKeyHashSet = computed(
 );
 
 const canOpenJoinReview = computed(() => {
-  if (!snap.value || !snap.value.pinsValid || !snap.value.joinSafe) return false;
+  if (!snap.value || marketChecksFailed.value) return false;
   if (!wallet.connected) return false;
   if (selectedLenderKeys.value.length < positionCount.value) return false;
   if (!hasEnoughErg.value || !hasEnoughLit.value) return false;
@@ -243,9 +243,9 @@ function switchSource(mode: LithosSourceMode) {
               :class="
                 !snap
                   ? 'is-idle'
-                  : snap.joinSafe
-                    ? ''
-                    : 'is-warn'
+                  : lithos.marketStale || marketChecksFailed
+                    ? 'is-warn'
+                    : ''
               "
             />
             <span>
@@ -322,26 +322,39 @@ function switchSource(mode: LithosSourceMode) {
       </div>
     </section>
 
+    <div
+      v-if="lithos.marketStale && snap"
+      class="flex items-start gap-2.5 rounded-2xl border border-[color:var(--sf-line)] bg-[color:var(--sf-well-inset)] px-4 py-3 text-[12.5px] text-[color:var(--sf-ink-2)]"
+      role="status"
+    >
+      <refresh-cw-icon class="mt-0.5 h-4 w-4 shrink-0" />
+      <div>
+        <div class="font-semibold">Showing the last market update</div>
+        <p>Block #{{ snap.height.toLocaleString("en-US") }} · {{ marketUpdatedAt }}</p>
+        <p v-if="lithos.error" class="text-[11.5px] text-[color:var(--sf-muted)]">{{ lithos.error }}</p>
+      </div>
+    </div>
+
     <!-- Safety / Error Banners -->
     <div
-      v-if="lithos.error"
+      v-else-if="lithos.error"
       class="flex items-start gap-2.5 rounded-2xl border border-[color:var(--sf-line-ask)] bg-[color:var(--sf-ask-soft)]/70 px-4 py-3 text-[12.5px] text-[color:var(--sf-ask)]"
     >
       <alert-triangle-icon class="mt-0.5 h-4 w-4 shrink-0" />
       <div class="space-y-0.5">
-        <div class="font-semibold">Scanner Unavailable — Joins Halted (Fail-Closed)</div>
+        <div class="font-semibold">Market data unavailable</div>
         <p class="text-[12px] text-[color:var(--sf-ink)]">{{ lithos.error }}</p>
       </div>
     </div>
 
     <div
-      v-else-if="snap && (!snap.pinsValid || !snap.joinSafe)"
+      v-else-if="snap && marketChecksFailed"
       class="flex items-start gap-2.5 rounded-2xl border border-[color:var(--sf-line-ask)] bg-[color:var(--sf-ask-soft)]/70 px-4 py-3 text-[12.5px] text-[color:var(--sf-ask)]"
     >
       <alert-triangle-icon class="mt-0.5 h-4 w-4 shrink-0" />
       <div class="space-y-0.5">
         <div class="font-semibold">
-          {{ !snap.pinsValid ? "Contract Hash Pin Mismatch — Joins Disabled" : "Pre-Flight Safety Gate Active" }}
+          {{ !snap.pinsValid ? "Contract hash pin mismatch" : "Market state is still syncing" }}
         </div>
         <p class="text-[12px] text-[color:var(--sf-ink)]">
           {{ snap.pinError || snap.joinBlockReason }}
@@ -448,7 +461,7 @@ function switchSource(mode: LithosSourceMode) {
             {{ formatNumber(snap.measuredBlocksPerDay, 1, 1) }}
             <span class="text-[12px] font-normal text-[color:var(--sf-muted)]">blk/d</span>
           </template>
-          <template v-else-if="snap">0 blk/d</template>
+          <template v-else-if="snap && lithos.feeHistory">0 blk/d</template>
           <template v-else>—</template>
         </div>
         <div class="mt-0.5 text-[11px] text-[color:var(--sf-muted)]">
@@ -951,7 +964,7 @@ function switchSource(mode: LithosSourceMode) {
               </span>
             </div>
             <div class="flex items-center justify-between">
-              <span class="text-[color:var(--sf-muted)]">Returnable LIT Permit (Exact)</span>
+              <span class="text-[color:var(--sf-muted)]">Estimated Returnable LIT Permit</span>
               <span class="sf-mono font-semibold text-[color:var(--sf-cobalt)]">
                 {{ fmtLit(steppedPermits.totalPermit) }} LIT
               </span>
@@ -1007,7 +1020,7 @@ function switchSource(mode: LithosSourceMode) {
             <span>
               <template v-if="!snap">Syncing Protocol...</template>
               <template v-else-if="!snap.pinsValid">Contract Pin Mismatch — Disabled</template>
-              <template v-else-if="!snap.joinSafe">Waiting for Safe Scan...</template>
+              <template v-else-if="marketChecksFailed">Waiting for complete market data…</template>
               <template v-else-if="selectedLenderKeys.length < positionCount">
                 Derive Free EIP-3 Address First
               </template>

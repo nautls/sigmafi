@@ -203,6 +203,24 @@ export interface LithosChainHeight {
   readonly blockId: string;
 }
 
+export class LithosTipChangedError extends LithosConflictError {
+  constructor(message: string) {
+    super(message);
+    this.name = "LithosTipChangedError";
+  }
+}
+
+export function assertSameLithosTip(before: LithosChainHeight, after: LithosChainHeight): void {
+  if (!/^[0-9a-f]{64}$/.test(before.blockId) || !/^[0-9a-f]{64}$/.test(after.blockId)) {
+    throw new LithosScanError("Could not verify the chain tip block ID.");
+  }
+  if (before.height !== after.height || before.blockId !== after.blockId) {
+    throw new LithosTipChangedError(
+      `Chain tip changed or sources disagree (#${before.height} ${before.blockId.slice(0, 8)} to #${after.height} ${after.blockId.slice(0, 8)}). Retry the scan.`
+    );
+  }
+}
+
 /**
  * Quotes raw JSON integer literals for nanoERG and token amount fields before
  * `JSON.parse` so values near `Long.MAX` (`9223372036854775807`) never lose precision.
@@ -353,6 +371,8 @@ export interface LithosHistoricalClient {
     minHeight: number,
     signal?: AbortSignal
   ): Promise<{ readonly height: number; readonly blockId: string; readonly boxes: readonly ChainBox[] }>;
+  /** Gate history for callers already bracketing all reads with their own tip checks. */
+  fetchGateHistory(minHeight: number, signal?: AbortSignal): Promise<readonly ChainBox[]>;
   fetchUnspentByTokenIdExhaustive(tokenId: string, signal?: AbortSignal): Promise<ChainBox[]>;
   fetchGuardMempoolTxs(signal?: AbortSignal): Promise<LithosMempoolTx[]>;
   fetchBoxById(boxId: string, signal?: AbortSignal): Promise<ChainBox | null>;
@@ -378,7 +398,8 @@ export class LithosExplorerClient implements LithosHistoricalClient {
   private async getJson<T>(
     path: string,
     signal?: AbortSignal,
-    allowNotFound = false
+    allowNotFound = false,
+    cache?: RequestCache
   ): Promise<T | null> {
     const url = `${this.endpoint}${path}`;
     const timeout = withTimeoutSignal(signal, REQUEST_TIMEOUT_MS);
@@ -387,6 +408,7 @@ export class LithosExplorerClient implements LithosHistoricalClient {
       res = await fetch(url, {
         method: "GET",
         headers: { Accept: "application/json" },
+        cache,
         signal: timeout.signal
       });
     } catch (err) {
@@ -424,8 +446,11 @@ export class LithosExplorerClient implements LithosHistoricalClient {
 
   async fetchHeight(signal?: AbortSignal): Promise<LithosChainHeight> {
     const info =
-      (await this.getJson<ExplorerInfo>("/info", signal).catch(() => null)) ??
-      (await this.getJson<ExplorerInfo>("/networkState", signal));
+      (await this.getJson<ExplorerInfo>("/info", signal, false, "no-store").catch((err) => {
+        if (signal?.aborted || (err instanceof LithosScanError && err.status === 429)) throw err;
+        return null;
+      })) ??
+      (await this.getJson<ExplorerInfo>("/networkState", signal, false, "no-store"));
 
     const height = Number(info?.height ?? info?.fullHeight ?? 0);
     if (!Number.isInteger(height) || height <= 0) {
@@ -550,6 +575,13 @@ export class LithosExplorerClient implements LithosHistoricalClient {
     signal?: AbortSignal
   ): Promise<{ readonly height: number; readonly blockId: string; readonly boxes: readonly ChainBox[] }> {
     const hBefore = await this.fetchHeight(signal);
+    const boxes = await this.fetchGateHistory(minHeight, signal);
+    const hAfter = await this.fetchHeight(signal);
+    assertSameLithosTip(hBefore, hAfter);
+    return { ...hAfter, boxes };
+  }
+
+  async fetchGateHistory(minHeight: number, signal?: AbortSignal): Promise<readonly ChainBox[]> {
     const stopBelow = Math.max(0, minHeight - 60);
     const basePath = `/boxes/byAddress/${encodeURIComponent(LITHOS_GATE_ADDRESS)}`;
 
@@ -634,18 +666,7 @@ export class LithosExplorerClient implements LithosHistoricalClient {
       }
     }
 
-    const hAfter = await this.fetchHeight(signal);
-    if (hAfter.height !== hBefore.height) {
-      throw new LithosConflictError(
-        `Explorer height moved during historical scan (${hBefore.height} → ${hAfter.height}). Retry scan.`
-      );
-    }
-
-    return {
-      height: hAfter.height,
-      blockId: hAfter.blockId,
-      boxes: Array.from(collected.values())
-    };
+    return Array.from(collected.values());
   }
 
   /**

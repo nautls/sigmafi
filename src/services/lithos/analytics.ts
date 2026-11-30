@@ -10,6 +10,7 @@ import type {
   LithosExplorerBoxWithBlock,
   LithosExplorerClient
 } from "./client";
+import { LithosScanError } from "./client";
 import {
   decodeCollateralBox,
   decodeProofOfSpendBox,
@@ -18,6 +19,7 @@ import {
   isProofOfSpendBox,
   isQueueBox,
   LithosCollateralBox,
+  LithosProofOfSpendBox,
   LithosQueueBox
 } from "./codec";
 import {
@@ -32,7 +34,8 @@ import {
   LITHOS_PERMIT_RETURN_ERG,
   LITHOS_PRINCIPAL_FLOOR,
   LITHOS_PRIORITY_FEE_BREAKEVEN,
-  LITHOS_PRIORITY_FEE_SOFT_MIN
+  LITHOS_PRIORITY_FEE_SOFT_MIN,
+  LITHOS_RETIRING_HOLD_BLOCKS
 } from "./contracts";
 
 export const LITHOS_CLEARANCE_DEFAULT_BLOCKS = LITHOS_AGE_PRIORITY_THRESHOLD; // 7,200 (~10 days)
@@ -553,6 +556,8 @@ export interface LithosFeeHistoryReport {
   readonly tipHeight: number;
   readonly tipTimestampMs: number;
   readonly totalLithosBlocks: number;
+  readonly recentLithosBlocks: number;
+  readonly recentRetirementProofs: readonly LithosProofOfSpendBox[];
   readonly matchedPriorityBlocks: number;
   readonly totalSettledPriorityNano: bigint;
   readonly avgSettledPriorityNano: bigint | null;
@@ -624,6 +629,8 @@ export function buildFeeHistoryReport(params: {
   readonly tipHeight: number;
   readonly tipTimestampMs: number;
   readonly records: readonly LithosSettledBlockRecord[];
+  readonly recentLithosBlocks?: number;
+  readonly recentRetirementProofs?: readonly LithosProofOfSpendBox[];
   readonly feeHistorySampleIds?: ReadonlySet<string>;
   readonly txFeesLoading: boolean;
   readonly txFeesComplete: boolean;
@@ -633,6 +640,10 @@ export function buildFeeHistoryReport(params: {
     tipHeight,
     tipTimestampMs,
     records,
+    recentLithosBlocks = records.filter((r) =>
+      r.height > tipHeight - LITHOS_SETTLED_BID_WINDOW_DAYS * LITHOS_BLOCKS_PER_DAY && r.height <= tipHeight
+    ).length,
+    recentRetirementProofs = [],
     feeHistorySampleIds,
     txFeesLoading,
     txFeesComplete
@@ -753,6 +764,8 @@ export function buildFeeHistoryReport(params: {
     tipHeight,
     tipTimestampMs,
     totalLithosBlocks,
+    recentLithosBlocks,
+    recentRetirementProofs,
     matchedPriorityBlocks: totalLithosBlocks,
     totalSettledPriorityNano,
     avgSettledPriorityNano,
@@ -898,6 +911,10 @@ export async function loadLithosFeeHistory(params: {
   // Match Proof-of-Spend boxes within the requested block window
   const rawRecords: LithosSettledBlockRecord[] = [];
   const seenPosTx = new Set<string>();
+  const recentCutoff = tip.height - LITHOS_SETTLED_BID_WINDOW_DAYS * LITHOS_BLOCKS_PER_DAY;
+  const retirementCutoff = tip.height - LITHOS_RETIRING_HOLD_BLOCKS;
+  const recentRetirementProofs: LithosProofOfSpendBox[] = [];
+  let recentLithosBlocks = 0;
 
   for (const entry of gateBoxes as readonly LithosExplorerBoxWithBlock[]) {
     if (!isProofOfSpendBox(entry.box)) continue;
@@ -908,12 +925,14 @@ export async function loadLithosFeeHistory(params: {
     } catch {
       continue;
     }
-    if (pos.minedHeight < minHeight) continue;
+    if (pos.minedHeight < minHeight || pos.minedHeight > tip.height) continue;
+    seenPosTx.add(entry.box.transactionId);
+    if (pos.minedHeight > recentCutoff) recentLithosBlocks++;
+    if (pos.minedHeight >= retirementCutoff) recentRetirementProofs.push(pos);
 
     const matched = spentByTxId.get(entry.box.transactionId);
     if (!matched) continue;
 
-    seenPosTx.add(entry.box.transactionId);
     const cachedBlock = entry.blockId ? blockFeeCache.get(entry.blockId) : undefined;
     const approxTimestampMs =
       cachedBlock?.timestampMs ??
@@ -957,6 +976,8 @@ export async function loadLithosFeeHistory(params: {
     tipHeight: tip.height,
     tipTimestampMs: tip.timestampMs,
     records: rawRecords,
+    recentLithosBlocks,
+    recentRetirementProofs,
     feeHistorySampleIds,
     txFeesLoading: rawRecords.length > 0,
     txFeesComplete: rawRecords.length === 0
@@ -972,9 +993,10 @@ export async function loadLithosFeeHistory(params: {
 
   const CONCURRENCY = 5;
   let cursor = 0;
+  let rateLimitError: LithosScanError | undefined;
 
   async function worker() {
-    while (cursor < toFetch.length) {
+    while (!rateLimitError && cursor < toFetch.length) {
       if (signal?.aborted) return;
       const blockId = toFetch[cursor++];
       try {
@@ -982,8 +1004,8 @@ export async function loadLithosFeeHistory(params: {
         if (info) {
           blockFeeCache.set(blockId, info);
         }
-      } catch {
-        // Isolate single-block failures so partial samples still render cleanly
+      } catch (err) {
+        if (err instanceof LithosScanError && err.status === 429) rateLimitError = err;
       }
     }
   }
@@ -1038,10 +1060,13 @@ export async function loadLithosFeeHistory(params: {
     tipHeight: tip.height,
     tipTimestampMs: tip.timestampMs,
     records: enriched,
+    recentLithosBlocks,
+    recentRetirementProofs,
     feeHistorySampleIds,
     txFeesLoading: false,
-    txFeesComplete: true
+    txFeesComplete: !rateLimitError
   });
   onUpdate?.(finalReport);
+  if (rateLimitError) throw rateLimitError;
   return finalReport;
 }
