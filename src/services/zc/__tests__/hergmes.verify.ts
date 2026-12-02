@@ -4,8 +4,8 @@
  *
  * Step 1 coverage (`ZcHergmesClient` & `ZcChainClient` live/spendable extensions):
  *  1. URL validation & lazy `Relay` instantiation (no socket on empty/invalid URL).
- *  2. `relay.rest.status()` network mismatch rejection vs valid 23-subscription startup
- *     (22 V2 P2S contract addresses + 1 Oracle NFT + `relay.onTip`).
+ *  2. `relay.rest.status()` network mismatch rejection vs valid 25-subscription startup
+ *     (24 tracked V2 P2S contract addresses — 22 canonical + 2 legacy LendOffer — + 1 Oracle NFT + `relay.onTip`).
  *  3. Aggregate `streamPhase` priority (`rejected` > `disconnected` > `waiting` > `live` / `snapshot` / `catching_up`).
  *  4. Exact `BoxView.spendable` / `confirmed` / `pending` mapping into `LiveZcSnapshot`
  *     (including `bigint` precision > 2^53, mempool-spent exclusions, and oracle `refreshPending`).
@@ -45,8 +45,10 @@ import {
   ZcChainClient
 } from "../chainClient";
 import {
+  ALL_TRACKED_ZC_SCRIPTS,
   getZcScript,
   getZcScriptAddress,
+  LEGACY_ZC_SCRIPTS,
   ZC_ORACLE_V2_ERGO_TREE,
   ZC_ORACLE_V2_NFT,
   ZC_PINNED_COMMIT,
@@ -472,7 +474,7 @@ async function main(): Promise<void> {
     client.dispose();
   });
 
-  await runSuite("3. 23 subscriptions, tip-gating, and aggregate streamPhase priority", async () => {
+  await runSuite("3. 25 subscriptions (22 canonical + 2 legacy + oracle), tip-gating, and aggregate streamPhase priority", async () => {
     const relay = new MockRelay();
     const client = new ZcHergmesClient("https://relay.example.com/", {
       network: Network.Mainnet,
@@ -484,18 +486,47 @@ async function main(): Promise<void> {
 
     await client.start();
     assertEq(relay.restStatusCalls, 1, "status called once");
-    assertEq(relay.subs.size, 23, "22 scripts + 1 oracle NFT = 23 subscriptions");
+    assertEq(ZC_SCRIPTS.length, 22, "22 canonical scripts");
+    assertEq(LEGACY_ZC_SCRIPTS.length, 2, "2 legacy LendOffer scripts");
+    assertEq(ALL_TRACKED_ZC_SCRIPTS.length, 24, "24 total tracked scripts");
+    assertEq(
+      relay.subs.size,
+      ALL_TRACKED_ZC_SCRIPTS.length + 1,
+      "24 tracked scripts (22 canonical + 2 legacy LendOffer) + 1 oracle NFT = 25 subscriptions"
+    );
     assertEq(relay.tipListeners.size, 1, "tip listener attached");
     assertEq(client.getRelay(), relay as unknown, "getRelay returns shared relay");
 
-    for (const script of ZC_SCRIPTS) {
+    for (const script of ALL_TRACKED_ZC_SCRIPTS) {
       const addr = getZcScriptAddress(script, Network.Mainnet);
       assert(relay.subs.has(`a:${addr}`), `subscribed to ${script.label}`);
+    }
+    for (const legacyScript of LEGACY_ZC_SCRIPTS) {
+      const addr = getZcScriptAddress(legacyScript, Network.Mainnet);
+      assert(relay.subs.has(`a:${addr}`), `subscribed to legacy ${legacyScript.label}`);
     }
     assert(relay.subs.has(`t:${ZC_ORACLE_V2_NFT}`), "subscribed to oracle NFT");
     assertEq(client.getStreamPhase(), "snapshot", "starts in snapshot");
 
-    // All 23 keys live, but tip NOT yet received -> catching_up
+    // REST fallback fetchAllUnspentZcBoxes before stream is live queries all 24 tracked script addresses
+    const restFallback = await client.fetchAllUnspentZcBoxes();
+    assertEq(restFallback.cut, false, "REST fallback not cut");
+    const restQueriedAddrs = new Set(
+      relay.restBoxesCalls
+        .map((k) => ("address" in k ? k.address : null))
+        .filter((a): a is string => a !== null)
+    );
+    for (const legacyScript of LEGACY_ZC_SCRIPTS) {
+      const addr = getZcScriptAddress(legacyScript, Network.Mainnet);
+      assert(restQueriedAddrs.has(addr), `REST fallback queried legacy ${legacyScript.label}`);
+    }
+    assertEq(
+      restQueriedAddrs.size,
+      ALL_TRACKED_ZC_SCRIPTS.length,
+      "REST fallback queries all 24 tracked script addresses"
+    );
+
+    // All 25 keys live, but tip NOT yet received -> catching_up
     const tip1: BlockRef = { height: 1_500_010, headerId: hexId("a10") };
     relay.setAllLive(tip1);
     assertEq(client.getStreamPhase(), "catching_up", "waits for tip before marking live");
@@ -503,7 +534,7 @@ async function main(): Promise<void> {
     // Now emit tip -> live
     const readyPromise = client.waitUntilReady(1000);
     relay.emitTip(tip1);
-    assertEq(client.getStreamPhase(), "live", "becomes live once tip + all 23 keys live");
+    assertEq(client.getStreamPhase(), "live", "becomes live once tip + all 25 keys live");
 
     const snap = await readyPromise;
     assertEq(snap.state.height, 1_500_010, "snapshot height");

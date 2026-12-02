@@ -13,6 +13,7 @@ import {
   getDefaultZcExplorerUrl,
   getDefaultZcGraphqlUrl,
   getDefaultZcHergmesUrl,
+  getZcApiKey,
   getZcBaseUrl,
   getZcDataSource,
   getZcExplorerUrl,
@@ -366,6 +367,7 @@ export const useZcStore = defineStore("zc", () => {
   let pendingPushSync = false;
   let subscribers = 0;
   let lastBlockId = "";
+  let lastLithosApiKey: string | null = null;
   let unsubSnapshot: (() => void) | null = null;
   let unsubPhase: (() => void) | null = null;
   let walletOverlayRefreshTimer: number | null = null;
@@ -521,6 +523,7 @@ export const useZcStore = defineStore("zc", () => {
     resetZcEngine();
     revision.value = 0;
     lastBlockId = "";
+    lastLithosApiKey = null;
     loading.value = true;
     error.value = null;
     configureSchedule();
@@ -578,6 +581,7 @@ export const useZcStore = defineStore("zc", () => {
     setZcBaseUrl(url);
     baseUrl.value = getZcBaseUrl();
     revision.value = 0;
+    lastLithosApiKey = null;
     void poll(true);
   }
 
@@ -642,7 +646,15 @@ export const useZcStore = defineStore("zc", () => {
     }
     inFlight = true;
     try {
-      const ifRev = !force && connected.value && revision.value > 0 ? revision.value : undefined;
+      const currentLithosKey = dataSource.value === "lithos" ? getZcApiKey() : "";
+      const lithosKeyChanged =
+        dataSource.value === "lithos" &&
+        lastLithosApiKey !== null &&
+        currentLithosKey !== lastLithosApiKey;
+      const ifRev =
+        !force && !lithosKeyChanged && connected.value && revision.value > 0
+          ? revision.value
+          : undefined;
       const res = await zcApi.getInfo(ifRev);
       if ("notModified" in res && res.notModified) {
         return;
@@ -653,6 +665,7 @@ export const useZcStore = defineStore("zc", () => {
       const nextBlockId = info.at?.blockId ?? "";
       const blockMoved = nextBlockId !== "" && nextBlockId !== lastBlockId;
       lastBlockId = nextBlockId;
+      lastLithosApiKey = dataSource.value === "lithos" ? currentLithosKey : null;
 
       connected.value = true;
       loading.value = false;
@@ -666,7 +679,7 @@ export const useZcStore = defineStore("zc", () => {
       if (info.defaults) defaults.value = info.defaults;
       setChainNowAnchor(height.value);
       syncRelayHandle();
-      if (force) refreshSeq.value += 1;
+      if (force || lithosKeyChanged) refreshSeq.value += 1;
 
       if (info.oracle) {
         oracle.price = Number(info.oracle.usdPerErg) || 0;
@@ -682,7 +695,7 @@ export const useZcStore = defineStore("zc", () => {
         oracle.missing = true;
       }
 
-      if (force || revision.value !== prevRev || !markets.ERG.curves) {
+      if (force || lithosKeyChanged || revision.value !== prevRev || !markets.ERG.curves) {
         const fillsDirty =
           dataSource.value === "hergmes"
             ? force || zcGraphqlEngine.consumeFillsDirty() || !markets.ERG.curves

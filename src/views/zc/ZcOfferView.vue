@@ -328,6 +328,31 @@ function openSellAgainst() {
         </router-link>
       </div>
 
+      <!-- Legacy Contract Notice -->
+      <div
+        v-if="offer.legacy"
+        class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[color:var(--sf-line-ask)] bg-[color:var(--sf-ask-soft)] px-3.5 py-2 text-[12px]"
+      >
+        <span class="text-[color:var(--sf-ink)]">
+          <strong class="font-semibold text-[color:var(--sf-warn)]">Legacy contract:</strong>
+          <template v-if="offer.owner">
+            This lend offer uses the pre-upgrade contract. Cancel &amp; refund and recreate on the upgraded contract when convenient.
+          </template>
+          <template v-else>
+            This lend offer uses the pre-upgrade contract and remains live and matchable.
+          </template>
+        </span>
+        <button
+          v-if="offer.owner"
+          type="button"
+          class="sf-mono inline-flex items-center gap-1 font-semibold text-[color:var(--sf-ask)] hover:underline"
+          @click="openCancelPreview"
+        >
+          <span>Cancel &amp; Refund</span>
+          <arrow-right-icon class="h-3.5 w-3.5" />
+        </button>
+      </div>
+
       <!-- Top Identity & KPI Banner -->
       <header class="sf-terminal-plate rounded-[18px] rounded-tl-[6px] p-3.5">
         <div class="flex flex-wrap items-center justify-between gap-3">
@@ -364,6 +389,13 @@ function openSellAgainst() {
                   "
                 >
                   {{ offer.pending ? "Pending" : offer.owner ? "Yours" : usable ? "Bidding" : offer.reason }}
+                </span>
+                <span
+                  v-if="offer.legacy"
+                  class="sf-mono rounded-[5px] border border-[color:var(--sf-line-ask)] bg-[color:var(--sf-ask-soft)] px-2 py-0.5 text-[10px] font-semibold uppercase text-[color:var(--sf-warn)]"
+                  title="Pre-upgrade LendOffer contract (still live, matchable, and cancellable)"
+                >
+                  Legacy
                 </span>
               </div>
 

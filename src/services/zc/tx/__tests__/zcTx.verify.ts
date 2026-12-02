@@ -40,8 +40,12 @@ import {
 } from "../../boxes";
 import { ChainTransaction, GraphqlTokenInfo, ZcChainClient } from "../../chainClient";
 import {
+  ALL_TRACKED_ZC_SCRIPTS,
+  ALL_ZC_BOX_TREES,
+  classifyErgoTree,
   getZcExpressionHash,
   getZcScript,
+  LEGACY_ZC_SCRIPTS,
   ZC_EXPRESSIONS,
   ZC_ORACLE_V2_ERGO_TREE,
   ZC_ORACLE_V2_NFT,
@@ -1155,9 +1159,9 @@ async function runAll(): Promise<void> {
     );
   });
 
-  // 16. FS-2: Pinned WrapMint contract & blake2b256 verification of all 22 ZC_SCRIPTS
-  await test("16. [FS-2] WrapMint pinned to adce8ac (466 B) and all 22 ZC_SCRIPTS match their treeHash", () => {
-    assert.equal(ZC_PINNED_COMMIT, "adce8ac");
+  // 16. FS-2: Pinned WrapMint contract & blake2b256 verification of all 24 tracked ZC scripts
+  await test("16. [FS-2] Contracts pinned to 4790a7d (WrapMint 466 B) and all 22 canonical + 2 legacy scripts match treeHash", () => {
+    assert.equal(ZC_PINNED_COMMIT, "4790a7d");
     const wrapMint = getZcScript("WrapMint", null);
     assert.equal(wrapMint.ergoTreeHex.length / 2, 466, "WrapMint ErgoTree must be 466 bytes");
     assert.equal(
@@ -1169,7 +1173,10 @@ async function runAll(): Promise<void> {
       "9972a876f976da80074b4e0d81fc4cc1b731df11ca5f0128f8d072883b48dcba"
     );
     assert.equal(ZC_SCRIPTS.length, 22);
-    for (const s of ZC_SCRIPTS) {
+    assert.equal(LEGACY_ZC_SCRIPTS.length, 2);
+    assert.equal(ALL_TRACKED_ZC_SCRIPTS.length, 24);
+    assert.equal(ALL_ZC_BOX_TREES.length, 24);
+    for (const s of ALL_TRACKED_ZC_SCRIPTS) {
       const actual = hex.encode(blake2b256(hex.decode(s.ergoTreeHex)));
       assert.equal(actual, s.treeHash, `Tree hash mismatch for ${s.label}`);
     }
@@ -2472,6 +2479,182 @@ async function runAll(): Promise<void> {
     );
     const bPendClaim = await buildZcAction({ type: "claim", tokenId: pendBondAsset }, pendDeps);
     assert.equal(bPendClaim.signers[0], null);
+  });
+
+  // 24. LendOffer upgrade & legacy LendOffer scan / view / cancel compatibility
+  await test("24. LendOffer upgrade: canonical-only creation & legacy view/match/cancel parity", async () => {
+    // (a) Registry counts, pinned hashes, and separation between canonical ZC_SCRIPTS (22) and ALL_TRACKED_ZC_SCRIPTS (24)
+    assert.equal(ZC_SCRIPTS.length, 22, "ZC_SCRIPTS must stay at exact length 22");
+    assert.equal(LEGACY_ZC_SCRIPTS.length, 2, "LEGACY_ZC_SCRIPTS must contain both pre-fix LendOffer scripts");
+    assert.equal(ALL_TRACKED_ZC_SCRIPTS.length, 24, "ALL_TRACKED_ZC_SCRIPTS must contain 22 canonical + 2 legacy");
+    assert.equal(ALL_ZC_BOX_TREES.length, 24, "ALL_ZC_BOX_TREES must include both canonical and legacy LendOffer trees");
+
+    const canonErg = getZcScript("LendOffer", "ERG");
+    const canonSig = getZcScript("LendOffer", "SigUSD");
+    const legacyErg = LEGACY_ZC_SCRIPTS.find((s) => s.kind === "LendOffer" && s.market === "ERG");
+    const legacySig = LEGACY_ZC_SCRIPTS.find((s) => s.kind === "LendOffer" && s.market === "SigUSD");
+    assert.ok(legacyErg && legacySig, "Legacy ERG and SigUSD LendOffer entries must exist");
+
+    assert.equal(
+      canonErg.treeHash,
+      "3ac2ab0bf48640f8904be7cadc549d78618f4d021cc5815796560b63bcbfc52c"
+    );
+    assert.equal(
+      canonSig.treeHash,
+      "91e77984150ef96afce82a4f3fd8413f7e127aae4d8f0293dd4ad7b81683bc6e"
+    );
+    assert.equal(
+      canonErg.templateHash,
+      "c2e0b38e5889a3230b662cd9efb7ba5b7e8053e38d83f1f07f346716c5068e50"
+    );
+    assert.equal(canonSig.templateHash, canonErg.templateHash);
+    assert.equal(
+      legacyErg!.treeHash,
+      "5fac97abf7d708d6e83b0600404fbd0b0ff33466afb134fb09713f08bdbd1844"
+    );
+    assert.equal(
+      legacySig!.treeHash,
+      "314a145830e112d22cc1dc58a5cef3f59a2a771138324e23f8f2ce908b71437e"
+    );
+    assert.equal(
+      legacyErg!.templateHash,
+      "73daef976f7574a8fd350bd804f593eea14577faa6747959aad6efdf3f00b686"
+    );
+    assert.equal(legacySig!.templateHash, legacyErg!.templateHash);
+    assert.ok(canonErg.ergoTreeHex !== legacyErg!.ergoTreeHex, "Canonical & legacy ERG LendOffer trees must differ");
+    assert.ok(canonSig.ergoTreeHex !== legacySig!.ergoTreeHex, "Canonical & legacy SigUSD LendOffer trees must differ");
+    assert.ok(ALL_ZC_BOX_TREES.includes(legacyErg!.ergoTreeHex), "ALL_ZC_BOX_TREES must include legacy ERG LendOffer");
+    assert.ok(ALL_ZC_BOX_TREES.includes(legacySig!.ergoTreeHex), "ALL_ZC_BOX_TREES must include legacy SigUSD LendOffer");
+    assert.ok(!ZC_SCRIPTS.some((s) => s.legacy === true), "ZC_SCRIPTS must not contain legacy entries");
+
+    // (b) classifyErgoTree recognizes both canonical (legacy !== true) and legacy (legacy === true) LendOffer trees
+    for (const [canon, leg, market] of [
+      [canonErg, legacyErg!, "ERG"],
+      [canonSig, legacySig!, "SigUSD"]
+    ] as const) {
+      const cHit = classifyErgoTree(canon.ergoTreeHex);
+      const cUpper = classifyErgoTree(canon.ergoTreeHex.toUpperCase());
+      assert.ok(cHit && cHit.kind === "LendOffer" && cHit.market === market);
+      assert.ok(cHit!.legacy !== true, `Canonical ${market} LendOffer must not have legacy=true`);
+      assert.equal(cUpper?.treeHash, canon.treeHash);
+
+      const lHit = classifyErgoTree(leg.ergoTreeHex);
+      const lUpper = classifyErgoTree(leg.ergoTreeHex.toUpperCase());
+      assert.ok(lHit && lHit.kind === "LendOffer" && lHit.market === market);
+      assert.equal(lHit!.legacy, true, `Legacy ${market} LendOffer must have legacy=true`);
+      assert.equal(lUpper?.treeHash, leg.treeHash);
+    }
+
+    // (c) getZcScript("LendOffer", m) and createOffer ONLY emit the NEW canonical LendOffer ErgoTree
+    const legH = createHarness();
+    legH.walletUtxos.push(
+      makeChainBox({ id: hexId(0xf0), ergoTree: TREE_A, value: 50n * ERG }),
+      makeChainBox({
+        id: hexId(0xe9),
+        ergoTree: TREE_A,
+        value: 5n * ERG,
+        assets: [{ tokenId: ZC_SIGUSD_TOKEN_ID, amount: 50_000n }]
+      })
+    );
+    const ergCreateAct: ZcTxAction = {
+      type: "createOffer",
+      body: {
+        market: "ERG",
+        capital: (5n * ERG).toString(),
+        minYieldBps: 700,
+        floorBps: 15_000,
+        curve: [{ blocks: 21_600, bps: 820 }]
+      }
+    };
+    const sigCreateAct: ZcTxAction = {
+      type: "createOffer",
+      body: {
+        market: "SigUSD",
+        capital: "5000",
+        minYieldBps: 700,
+        floorBps: 15_000,
+        curve: [{ blocks: 21_600, bps: 800 }]
+      }
+    };
+    const ergBuilt = await buildZcAction(ergCreateAct, legH.deps);
+    const sigBuilt = await buildZcAction(sigCreateAct, legH.deps);
+    assert.equal(
+      ergBuilt.unsignedTx.outputs[0].ergoTree.toLowerCase(),
+      canonErg.ergoTreeHex,
+      "ERG createOffer must emit NEW canonical LendOffer ErgoTree"
+    );
+    assert.equal(
+      sigBuilt.unsignedTx.outputs[0].ergoTree.toLowerCase(),
+      canonSig.ergoTreeHex,
+      "SigUSD createOffer must emit NEW canonical LendOffer ErgoTree"
+    );
+
+    const canonErgBox = candidateToChainBox(ergBuilt.unsignedTx, 0, hexId(0xf1), hexId(0xf2));
+    const canonSigBox = candidateToChainBox(sigBuilt.unsignedTx, 0, hexId(0xf3), hexId(0xf4));
+
+    // (d) Legacy LendOffer boxes (ERG + SigUSD) parse, remain standing="ok" & matchable, emit legacy:true, and cancel cleanly
+    const legacyErgBox: ChainBox = {
+      ...canonErgBox,
+      boxId: hexId(0xf5),
+      transactionId: hexId(0xf6),
+      ergoTree: legacyErg!.ergoTreeHex
+    };
+    const legacySigBox: ChainBox = {
+      ...canonSigBox,
+      boxId: hexId(0xf7),
+      transactionId: hexId(0xf8),
+      ergoTree: legacySig!.ergoTreeHex
+    };
+
+    const canonErgOffer = readZcBox(canonErgBox) as ZcOffer;
+    const legacyErgOffer = readZcBox(legacyErgBox) as ZcOffer;
+    const legacySigOffer = readZcBox(legacySigBox) as ZcOffer;
+    assert.ok(canonErgOffer && canonErgOffer.recordType === "offer" && !canonErgOffer.script.legacy);
+    assert.ok(legacyErgOffer && legacyErgOffer.recordType === "offer" && legacyErgOffer.script.legacy === true);
+    assert.ok(legacySigOffer && legacySigOffer.recordType === "offer" && legacySigOffer.script.legacy === true);
+
+    legH.registerRecord(canonErgBox);
+    legH.registerRecord(legacyErgBox);
+    legH.registerRecord(legacySigBox);
+    const legCtx = await legH.deps.getReadContext();
+    const legJson = new ZcJson(legCtx.matcher, {
+      mine: (ph) => ph === HASH_A,
+      disclosed: () => true,
+      chain: () => null,
+      origin: () => null
+    });
+
+    for (const legOffer of [legacyErgOffer, legacySigOffer]) {
+      const standing = legJson.offerStanding(legOffer);
+      assert.equal(
+        standing.status,
+        "ok",
+        `Legacy ${legOffer.market} LendOffer must remain standing=ok (matchable), got ${standing.status} (${standing.reasons.join(",")})`
+      );
+      assert.equal(standing.ok, true);
+      const originCheck = standing.checks.find((c) => c.key === "origin");
+      assert.ok(originCheck && originCheck.ok === true && originCheck.detail.toLowerCase().includes("legacy"));
+
+      const summary = legJson.offerJson(openOf(legOffer, false));
+      assert.equal(summary.legacy, true, `Legacy ${legOffer.market} offerJson must emit legacy: true`);
+    }
+    const canonSummary = legJson.offerJson(openOf(canonErgOffer, false));
+    assert.equal(canonSummary.legacy, undefined, "Canonical offerJson must NOT emit legacy");
+
+    // Cancel must work on both ERG and SigUSD legacy LendOffer boxes
+    for (const box of [legacyErgBox, legacySigBox]) {
+      const cancelAct: ZcTxAction = { type: "cancel", boxId: box.boxId };
+      const qCancel = await quoteZcAction(cancelAct, legH.deps);
+      assert.equal(
+        qCancel.refusals.length,
+        0,
+        `Legacy cancel quote for ${box.boxId} failed: ${qCancel.refusals.join("; ")}`
+      );
+      const bCancel = await buildZcAction(cancelAct, legH.deps);
+      assert.equal(bCancel.signers[0], null, "Legacy cancel IN(0) protocol box must have signer=null");
+      assert.equal(bCancel.signers[1], ADDR_A, "Legacy cancel IN(1) auth box must be signed by owner");
+      assert.ok(bCancel.unsignedTx.outputs.length >= 2, "Legacy cancel must produce refund + fee outputs");
+    }
   });
 
   console.log(`\nALL ${passed} VERIFICATION SUITES PASSED.\n`);

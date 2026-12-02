@@ -1337,11 +1337,26 @@ function previewUnwrap(w: ZcPortfolioWrap) {
                 >
                   <zc-order-mark kind="offer" :size="32" :market="item.offer.market" />
                   <div class="min-w-0">
-                    <div class="truncate text-[13px] font-bold text-[color:var(--sf-ink)] group-hover:text-[color:var(--sf-cobalt)]">
-                      Lend Offer · {{ item.offer.market }}
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <span class="truncate text-[13px] font-bold text-[color:var(--sf-ink)] group-hover:text-[color:var(--sf-cobalt)]">
+                        Lend Offer · {{ item.offer.market }}
+                      </span>
+                      <span
+                        v-if="item.offer.legacy"
+                        class="sf-mono shrink-0 rounded-[4px] border border-[color:var(--sf-line-ask)] bg-[color:var(--sf-ask-soft)] px-1.5 py-[1px] text-[9px] font-semibold uppercase text-[color:var(--sf-warn)]"
+                        title="Pre-upgrade LendOffer contract — cancel and recreate on the upgraded contract"
+                      >
+                        Legacy
+                      </span>
                     </div>
                     <div class="sf-mono truncate text-[10.5px] text-[color:var(--sf-dim)]">
                       {{ formatDur(item.offer.minBlocks, unit) }}–{{ formatDur(item.offer.maxBlocks, unit) }} · cov ≥ {{ Math.round(item.offer.floor) }}%
+                    </div>
+                    <div
+                      v-if="item.offer.legacy"
+                      class="mt-0.5 truncate text-[10px] text-[color:var(--sf-warn)]"
+                    >
+                      Pre-upgrade contract · cancel &amp; recreate on upgraded contract
                     </div>
                   </div>
                 </router-link>

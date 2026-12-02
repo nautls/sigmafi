@@ -148,6 +148,13 @@ async function copyId() {
             >
               {{ deliveryLabel }}
             </span>
+            <span
+              v-if="offer.legacy"
+              class="sf-mono rounded-[5px] border border-[color:var(--sf-line-ask)] bg-[color:var(--sf-ask-soft)] px-1.5 py-[2px] text-[9.5px] font-semibold uppercase text-[color:var(--sf-warn)]"
+              title="Pre-upgrade LendOffer contract (still live and matchable)"
+            >
+              Legacy
+            </span>
           </div>
 
           <div class="mt-1 flex items-center gap-1.5 text-[11.5px] text-[color:var(--sf-muted)]">
