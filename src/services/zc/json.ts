@@ -366,7 +366,13 @@ export class ZcJson {
           s.value < bigMax(tokenMinCont, MIN_BOX + batcherFee(o)) + MIN_BATCHING_FEE));
 
     const checks: ZcCheck[] = [
-      { key: "origin", ok: true, detail: "LendOffer script, standard" },
+      {
+        key: "origin",
+        ok: true,
+        detail: o.script.legacy
+          ? "LendOffer script, legacy (cancel and recreate on upgraded contract)"
+          : "LendOffer script, standard"
+      },
       {
         key: "expression",
         ok: policy,
@@ -673,6 +679,7 @@ export class ZcJson {
         : ch
           ? ch.initialValue.toString()
           : null,
+      ...(o.script.legacy ? { legacy: true } : {}),
       ...this.standingFields(s)
     };
   }

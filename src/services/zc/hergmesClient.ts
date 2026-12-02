@@ -25,9 +25,9 @@ import {
   ZcTxCheckResult
 } from "./chainClient";
 import {
+  ALL_TRACKED_ZC_SCRIPTS,
   getZcScriptAddress,
   ZC_ORACLE_V2_NFT,
-  ZC_SCRIPTS,
   ZcKind,
   ZcScript
 } from "./contracts";
@@ -426,7 +426,7 @@ export class ZcHergmesClient implements ZcChainClient {
 
   /**
    * Validates the relay's network via `GET /v1/status` against the active app network,
-   * then opens all 23 live subscriptions (22 V2 P2S contract addresses + 1 Oracle NFT)
+   * then opens all 25 live subscriptions (24 tracked V2 P2S contract addresses + 1 Oracle NFT)
    * and attaches the `relay.onTip` listener. Idempotent while already started.
    */
   start(): Promise<void> {
@@ -460,7 +460,7 @@ export class ZcHergmesClient implements ZcChainClient {
   }
 
   /**
-   * Waits until the relay reaches `"live"` (network validated, tip known, and all 23
+   * Waits until the relay reaches `"live"` (network validated, tip known, and all 25
    * subscriptions live) and returns the resulting `LiveZcSnapshot`.
    */
   waitUntilReady(
@@ -552,7 +552,7 @@ export class ZcHergmesClient implements ZcChainClient {
   }
 
   /**
-   * Closes all 23 subscriptions, cancels pending timers/requests, closes the shared `Relay`,
+   * Closes all 25 subscriptions, cancels pending timers/requests, closes the shared `Relay`,
    * and returns the client to `"idle"` while keeping registered listeners attached.
    */
   close(): void {
@@ -640,7 +640,9 @@ export class ZcHergmesClient implements ZcChainClient {
     const relay = this.requireRelay();
     const timeout = withTimeoutSignal(signal, REQUEST_TIMEOUT_MS);
     try {
-      const addresses = ZC_SCRIPTS.map((script) => getZcScriptAddress(script, this.network));
+      const addresses = ALL_TRACKED_ZC_SCRIPTS.map((script) =>
+        getZcScriptAddress(script, this.network)
+      );
       const perAddress = await mapPool(addresses, REST_BOX_CONCURRENCY, (address) =>
         this.fetchAllRestBoxesForKey(relay, { address }, timeout.signal)
       );
@@ -971,7 +973,7 @@ export class ZcHergmesClient implements ZcChainClient {
         }
       });
 
-      this.scriptSubs = ZC_SCRIPTS.map((script) => {
+      this.scriptSubs = ALL_TRACKED_ZC_SCRIPTS.map((script) => {
         const address = getZcScriptAddress(script, this.network);
         const subscription = relay.subscribe({ address }, { boxes: true });
         const slot: ScriptSubSlot = {
@@ -1056,7 +1058,7 @@ export class ZcHergmesClient implements ZcChainClient {
     if (!this.started) {
       return { phase: "idle", error: null };
     }
-    if (!this.oracleSub || this.scriptSubs.length !== ZC_SCRIPTS.length) {
+    if (!this.oracleSub || this.scriptSubs.length !== ALL_TRACKED_ZC_SCRIPTS.length) {
       return { phase: "connecting", error: null };
     }
 

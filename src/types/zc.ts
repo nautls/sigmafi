@@ -291,6 +291,7 @@ export interface ZcOfferSummary {
   ok: boolean;
   pending: boolean;
   owner: boolean;
+  legacy?: boolean;
   points: { d: number; y: number }[];
   checks: ZcCheckItem[];
 }

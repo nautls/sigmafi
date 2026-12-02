@@ -653,7 +653,7 @@ export class ZcGraphqlEngine {
    * Refreshes chain state from Hergmes (realtime push), Ergo Explorer REST, or Ergo GraphQL.
    * Fast path:
    *  - In `"hergmes"` mode, serves the live in-memory snapshot without polling when live.
-   *  - In `"explorer"` / `"graphql"` modes, skips the 22-tree UTXO scan when tip `blockId`
+   *  - In `"explorer"` / `"graphql"` modes, skips the 24-tree UTXO scan when tip `blockId`
    *    and oracle box have not moved since the current snapshot.
    */
   async refresh(force = false, signal?: AbortSignal): Promise<SnapshotState> {
@@ -1375,6 +1375,7 @@ export class ZcGraphqlEngine {
       range: [number, number];
       ok: boolean;
       reason: string | null;
+      legacy?: boolean;
     }[] = [];
 
     for (const eo of eligibleOffers) {
@@ -1401,7 +1402,8 @@ export class ZcGraphqlEngine {
         size: o.record.capital.toString(),
         range: [toSafeNum(eo.a), toSafeNum(eo.b)],
         ok: eo.standing.ok,
-        reason: eo.standing.reasons[0] ?? null
+        reason: eo.standing.reasons[0] ?? null,
+        ...(o.record.script.legacy ? { legacy: true } : {})
       });
     }
 

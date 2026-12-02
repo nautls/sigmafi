@@ -82,7 +82,8 @@ const filteredOffers = computed(() => {
     (o) =>
       o.id.toLowerCase().includes(qLower.value) ||
       o.chainId.toLowerCase().includes(qLower.value) ||
-      o.delivery.toLowerCase().includes(qLower.value)
+      o.delivery.toLowerCase().includes(qLower.value) ||
+      (!!o.legacy && "legacy".includes(qLower.value))
   );
 });
 
@@ -389,8 +390,17 @@ function isBuyback(a: ZcAskSummary) {
               <div class="flex items-center gap-2.5">
                 <zc-order-mark kind="offer" :size="26" :market="offer.market" />
                 <div>
-                  <div class="sf-mono font-medium leading-tight text-[color:var(--sf-ink)]">
-                    {{ shortenString(offer.id, 10) }}
+                  <div class="flex items-center gap-1.5 leading-tight">
+                    <span class="sf-mono font-medium text-[color:var(--sf-ink)]">
+                      {{ shortenString(offer.id, 10) }}
+                    </span>
+                    <span
+                      v-if="offer.legacy"
+                      class="sf-mono rounded-[4px] border border-[color:var(--sf-line-ask)] bg-[color:var(--sf-ask-soft)] px-1.5 py-[1px] text-[9px] font-semibold uppercase text-[color:var(--sf-warn)]"
+                      title="Pre-upgrade LendOffer contract"
+                    >
+                      Legacy
+                    </span>
                   </div>
                   <div class="text-[10.5px] text-[color:var(--sf-muted)]">
                     {{ offer.delivery === "unit" ? "Units" : `${offer.delivery} shares` }} ·

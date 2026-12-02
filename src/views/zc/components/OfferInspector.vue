@@ -248,6 +248,13 @@ function openCancelPreview() {
                 offer.pending ? "Pending" : offer.owner ? "Yours" : offer.ok ? "Bidding" : offer.reason
               }}
             </span>
+            <span
+              v-if="offer.legacy"
+              class="sf-mono rounded-[4px] border border-[color:var(--sf-line-ask)] bg-[color:var(--sf-ask-soft)] px-1.5 py-0.5 text-[9.5px] font-semibold uppercase text-[color:var(--sf-warn)]"
+              title="Pre-upgrade LendOffer contract"
+            >
+              Legacy
+            </span>
           </div>
 
           <div class="mt-1.5 flex items-center gap-1.5">
@@ -281,6 +288,19 @@ function openCancelPreview() {
 
     <!-- Scrollable Body -->
     <div class="sf-scroll min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3">
+      <!-- Legacy Contract Hint -->
+      <div
+        v-if="offer.legacy"
+        class="rounded-xl border border-[color:var(--sf-line-ask)] bg-[color:var(--sf-ask-soft)] px-2.5 py-2 text-[11px] leading-snug text-[color:var(--sf-ink-2)]"
+      >
+        <span class="font-semibold text-[color:var(--sf-warn)]">Legacy contract:</span>
+        {{
+          offer.owner
+            ? " Cancel & refund and recreate on the upgraded contract."
+            : " Pre-upgrade LendOffer; remains live and matchable."
+        }}
+      </div>
+
       <!-- Headline Figures -->
       <div
         class="grid grid-cols-2 divide-x divide-[color:var(--sf-line)] rounded-xl border border-[color:var(--sf-line)] bg-[color:var(--sf-well-inset)]"

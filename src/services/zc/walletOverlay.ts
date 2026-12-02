@@ -46,7 +46,7 @@ export const EMPTY_WALLET_OVERLAY: WalletOverlaySnapshot = {
 /**
  * Selects up to `maxAddresses` (default 50) wallet addresses to subscribe over the shared
  * Hergmes WebSocket so large HD wallets stay well under the relay's 200-subscription limit
- * (23 V2 protocol subscriptions + up to 50 wallet subscriptions = 73 max).
+ * (25 V2 protocol subscriptions + up to 50 wallet subscriptions = 75 max).
  * Priority: `changeAddress` first, then most recently used addresses, then up to 2 unused
  * addresses (and all remaining addresses whenever total <= `maxAddresses`).
  */

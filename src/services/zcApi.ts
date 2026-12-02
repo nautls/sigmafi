@@ -82,6 +82,7 @@ const EXPLORER_URL_KEY = "sigmafi.zc.explorerUrl";
 const GRAPHQL_URL_KEY = "sigmafi.zc.graphqlUrl";
 const BASE_URL_KEY = "sigmafi.zc.baseUrl";
 const API_KEY_STORAGE = "sigmafi.zc.apiKey";
+const lastNotModifiedKeyByPath = new Map<string, string>();
 
 const VERIFIED_META_BY_ID = new Map(
   VERIFIED_ASSETS.map((a) => [a.tokenId.toLowerCase(), a.metadata])
@@ -185,6 +186,7 @@ export function setZcDataSource(source: ZcDataSource): void {
   } catch {
     // storage unavailable
   }
+  lastNotModifiedKeyByPath.clear();
   if (target === "hergmes") {
     zcGraphqlEngine.setTransport("hergmes", getZcHergmesUrl(), {
       transport: "explorer",
@@ -265,6 +267,7 @@ export function setZcBaseUrl(url: string): void {
   } catch {
     // storage unavailable
   }
+  lastNotModifiedKeyByPath.clear();
 }
 
 export function getZcApiKey(): string {
@@ -283,6 +286,7 @@ export function setZcApiKey(key: string): void {
   } catch {
     // storage unavailable
   }
+  lastNotModifiedKeyByPath.clear();
 }
 
 const initialSource = getZcDataSource();
@@ -323,6 +327,7 @@ export function setZcDemoProvider(
 }
 
 export function resetZcEngine(): void {
+  lastNotModifiedKeyByPath.clear();
   zcGraphqlEngine.reset();
 }
 
@@ -355,13 +360,26 @@ async function lithosRequest<T>(
 ): Promise<T | { notModified: true }> {
   const headers: Record<string, string> = { Accept: "application/json" };
   if (options?.body !== undefined) headers["Content-Type"] = "application/json";
-  if (options?.auth) {
-    const key = getZcApiKey();
-    if (!key) throw new ZcApiError("API key required.", 401);
+  const key = getZcApiKey();
+  if (options?.auth && !key) {
+    throw new ZcApiError("API key required.", 401);
+  }
+  if (key) {
     headers.api_key = key;
   }
 
-  const url = `${getZcBaseUrl()}${path}${buildQuery(options?.query)}`;
+  const hasIfRevision =
+    options?.query?.ifRevision !== undefined && options?.query?.ifRevision !== null;
+  const baseQuery = options?.query ? { ...options.query, ifRevision: undefined } : undefined;
+  const cacheKey = `${path}${buildQuery(baseQuery)}`;
+  const canUseNotModified =
+    !!options?.allowNotModified &&
+    hasIfRevision &&
+    lastNotModifiedKeyByPath.get(cacheKey) === key;
+  const effectiveQuery =
+    hasIfRevision && !canUseNotModified ? baseQuery : options?.query;
+
+  const url = `${getZcBaseUrl()}${path}${buildQuery(effectiveQuery)}`;
   let res: Response;
   try {
     res = await fetch(url, {
@@ -375,7 +393,7 @@ async function lithosRequest<T>(
     throw new ZcApiError("Lithos client unreachable", 0, err);
   }
 
-  if (res.status === 304 && options?.allowNotModified) {
+  if (res.status === 304 && canUseNotModified) {
     return { notModified: true };
   }
 
@@ -391,6 +409,10 @@ async function lithosRequest<T>(
     const record = (json || {}) as Record<string, string | undefined>;
     const msg = record.detail || record.reason || record.message || `HTTP ${res.status}`;
     throw new ZcApiError(msg, res.status, json);
+  }
+
+  if (options?.allowNotModified || hasIfRevision || path === "/sigmafi/zc/info") {
+    lastNotModifiedKeyByPath.set(cacheKey, key);
   }
 
   return json as T;
@@ -864,6 +886,7 @@ export function adaptOfferSummary(raw: any): ZcOfferSummary {
     ok: status === "ok",
     pending: !!raw.pending,
     owner: !!raw.mine,
+    ...(raw.legacy ? { legacy: true } : {}),
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     points: (raw.curve || []).map((p: any) => ({ d: p.blocks, y: p.bps })),
     checks: Array.isArray(raw.checks) ? raw.checks : []
