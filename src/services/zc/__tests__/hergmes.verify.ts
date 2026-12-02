@@ -20,6 +20,7 @@ import { ErgoAddress } from "@fleet-sdk/core";
 import { blake2b256, hex } from "@fleet-sdk/crypto";
 import {
   BlockRef,
+  BoxById,
   BoxPage,
   BoxView,
   ChainParameters,
@@ -27,7 +28,6 @@ import {
   Key,
   PendingTx,
   Phase,
-  PoolBox,
   RelayError,
   Status,
   Subscription,
@@ -253,7 +253,7 @@ class MockRelay implements HergmesRelayLike {
     subblocksPerBlock: null
   });
 
-  restBoxHandler: (boxId: string) => Promise<PoolBox> = async (id) => {
+  restBoxHandler: (boxId: string) => Promise<BoxById> = async (id) => {
     throw new RelayError(404, `Box ${id} not found`, { code: "box_not_found" });
   };
 
@@ -843,11 +843,21 @@ async function main(): Promise<void> {
     const liveBox = makeConfirmedBox({ boxId: hexId("b10"), inclusionHeight: 1_500_038 });
     const spentBox = makeConfirmedBox({ boxId: hexId("b11"), inclusionHeight: 1_500_038 });
     const externalWalletBoxId = hexId("b12");
+    const blockSpentBoxId = hexId("b13");
+    const unknownBoxId = hexId("b14");
+    const legacyRelayBoxId = hexId("b15");
+    const spentByById = new Map<string, BoxById["spentBy"]>([
+      [externalWalletBoxId, null],
+      [spentBox.boxId, { transactionId: hexId("ee2"), pending: true }],
+      [blockSpentBoxId, { transactionId: hexId("ee3"), pending: false }],
+      // Relays < 0.4.0 answer unspent boxes only, without `spentBy`
+      [legacyRelayBoxId, undefined as unknown as null]
+    ]);
 
     relay.restBoxHandler = async (id) => {
-      if (id === externalWalletBoxId) {
+      if (spentByById.has(id)) {
         return {
-          boxId: externalWalletBoxId,
+          boxId: id,
           transactionId: hexId("a12"),
           value: "1500000000",
           index: 1,
@@ -855,7 +865,8 @@ async function main(): Promise<void> {
           inclusionHeight: 1_500_040,
           ergoTree: "0008cd02",
           assets: [],
-          additionalRegisters: {}
+          additionalRegisters: {},
+          spentBy: spentByById.get(id) as BoxById["spentBy"]
         };
       }
       throw new RelayError(404, "box not found", { code: "box_not_found" });
@@ -879,10 +890,16 @@ async function main(): Promise<void> {
     const spendable = await client.fetchSpendableBoxesByIds([
       liveBox.boxId,
       spentBox.boxId,
-      externalWalletBoxId
+      externalWalletBoxId,
+      blockSpentBoxId,
+      unknownBoxId,
+      legacyRelayBoxId
     ]);
     assertEq(spendable.has(liveBox.boxId), true, "live box served from in-memory map");
-    assertEq(spendable.has(spentBox.boxId), false, "mempool-spent box absent after 404");
+    assertEq(spendable.has(spentBox.boxId), false, "mempool-spent box (200 + spentBy) absent");
+    assertEq(spendable.has(blockSpentBoxId), false, "block-spent box (200 + spentBy) absent");
+    assertEq(spendable.has(unknownBoxId), false, "unknown box absent after 404");
+    assertEq(spendable.has(legacyRelayBoxId), true, "box without spentBy (relay < 0.4.0) kept");
     assertEq(spendable.has(externalWalletBoxId), true, "external spendable box fetched via REST");
     assertEq(
       spendable.get(externalWalletBoxId)?.value,

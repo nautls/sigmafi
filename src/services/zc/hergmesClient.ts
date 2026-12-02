@@ -764,7 +764,8 @@ export class ZcHergmesClient implements ZcChainClient {
       const fetched = await mapPool(missing, ITEM_CONCURRENCY, async (id) => {
         try {
           const raw = await relay.rest.box(id, { signal: timeout.signal });
-          return mapHergmesBox(raw);
+          // Relays >= 0.4.0 also answer spent boxes; older ones answer 404 and omit `spentBy`.
+          return raw.spentBy ? null : mapHergmesBox(raw);
         } catch (err) {
           if (isNotFoundRelayError(err)) return null;
           throw err;
