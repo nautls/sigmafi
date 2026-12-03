@@ -66,6 +66,7 @@ import {
 } from "../hergmesClient";
 import { ZcJson } from "../json";
 import { buildMarketBook, ZcMatcher } from "../matcher";
+import { YieldCurve } from "../pricing";
 import { ZcGraphqlEngine } from "../reads";
 import { resolverCacheStorageKey, ResolverStorageLike, ZcResolver } from "../resolver";
 import { encodeBytes, encodeInt, encodeLong, encodeLongs, encodeTokenPairs } from "../tx/encoding";
@@ -78,6 +79,8 @@ import {
   WALLET_ERG_TOKEN_ID,
   ZcWalletOverlayManager
 } from "../walletOverlay";
+import type { ZcOfferSummary } from "@/types/zc";
+import { bestBorrowClearingQuote } from "@/utils/zcMath";
 
 function assert(cond: unknown, msg: string): asserts cond {
   if (!cond) throw new Error(`Assertion failed: ${msg}`);
@@ -1869,7 +1872,121 @@ async function main(): Promise<void> {
     }
   });
 
-  console.log("\nAll 14 SigmaFi V2 Hergmes verification suites passed!");
+  await runSuite("15. Fee-adjusted borrow clearing quote clears ERG OfferCurve across slack window", async () => {
+    const h = 1_930_505;
+    const maturity = 1_944_000;
+    const ergOffer: ZcOfferSummary = {
+      id: hexId("a15"),
+      boxId: hexId("a15"),
+      chainId: hexId("a15"),
+      txId: hexId("b15"),
+      created: 1_929_582,
+      market: "ERG",
+      capital: 30,
+      funded: 30,
+      boxErg: 30,
+      minYieldBps: 10_000,
+      minBlocks: 5_040,
+      maxBlocks: 262_800,
+      floor: 125,
+      oracleAge: 30,
+      fee: 0.005,
+      reserve: 0.05,
+      rewardNow: 0.005,
+      minPrice: 0.000000001,
+      expiry: 1_951_181,
+      delivery: "dutch",
+      shares: null,
+      tokenBudget: null,
+      status: "ok",
+      reasons: [],
+      reason: null,
+      ok: true,
+      pending: false,
+      owner: false,
+      points: [
+        { d: 5_040, y: 12_901 },
+        { d: 18_606, y: 12_490 }
+      ],
+      checks: []
+    };
+
+    const q = bestBorrowClearingQuote([ergOffer], {
+      market: "ERG",
+      principal: 1,
+      maturity,
+      height: h,
+      cover: 125
+    });
+    assert(q !== null, "found clearing quote for 1 ERG borrow");
+    assert(q.feeImpactBps > 900, `1 ERG ~19d batcher fee impact > 900 bps (got ${q.feeImpactBps})`);
+
+    // Verify exact YieldCurve.accepts across all 3 slack blocks (h+1 .. h+3) against offerCost = 1.005 ERG
+    const curve = new YieldCurve(10_000n, [
+      [12_901n, 5_040n],
+      [12_490n, 18_606n]
+    ]);
+    const repayRaw = BigInt(Math.ceil(q.clearingRepayment * 1e9));
+    const costRaw = 1_000_000_000n + 5_000_000n;
+    for (let hCheck = h + 1; hCheck <= h + 3; hCheck++) {
+      assert(
+        curve.accepts(repayRaw, 1n, costRaw, 1n, BigInt(maturity - hCheck)),
+        `clearing repayment clears OfferCurve at h=${hCheck}`
+      );
+    }
+
+    // Capital overflow returns null rather than falsely claiming fill
+    const tooLarge = bestBorrowClearingQuote([ergOffer], {
+      market: "ERG",
+      principal: 50,
+      maturity,
+      height: h,
+      cover: 125
+    });
+    assertEq(tooLarge, null, "principal above offer capital returns null");
+
+    // SigUSD token offer does NOT add ERG batcherFee to SigUSD cost, and enforces minFillBps
+    const usdOffer: ZcOfferSummary = {
+      ...ergOffer,
+      id: hexId("c15"),
+      boxId: hexId("c15"),
+      chainId: hexId("c15"),
+      market: "SigUSD",
+      capital: 1_000,
+      funded: 1_000,
+      points: [
+        { d: 5_040, y: 1_200 },
+        { d: 18_606, y: 1_200 }
+      ],
+      minYieldBps: 1_200,
+      tokenBudget: {
+        originalCapital: 1_000,
+        totalErgBudget: 0.5,
+        minFillBps: 500, // 5% = 50 SigUSD min fill
+        rewardBudget: 0.1
+      }
+    };
+    const usdTooSmall = bestBorrowClearingQuote([usdOffer], {
+      market: "SigUSD",
+      principal: 20,
+      maturity,
+      height: h,
+      cover: 125
+    });
+    assertEq(usdTooSmall, null, "SigUSD borrow below minFillBps returns null");
+    const usdOk = bestBorrowClearingQuote([usdOffer], {
+      market: "SigUSD",
+      principal: 100,
+      maturity,
+      height: h,
+      cover: 125
+    });
+    assert(usdOk !== null, "SigUSD borrow above minFillBps clears");
+    assertEq(usdOk.batcherFee, 0, "SigUSD offerCost excludes ERG batcherFee");
+    assert(usdOk.feeImpactBps <= 5, `SigUSD fee impact near zero (got ${usdOk.feeImpactBps})`);
+  });
+
+  console.log("\nAll 15 SigmaFi V2 Hergmes verification suites passed!");
 }
 
 main().catch((err) => {

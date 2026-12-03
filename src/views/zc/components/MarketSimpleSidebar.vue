@@ -26,12 +26,15 @@ import {
   ZcCurves,
   ZcDurationUnit,
   ZcMarket,
+  ZcOfferSummary,
   ZcOrderbook,
   ZcPortfolioPosition,
   ZcSimulateResponse
 } from "@/types/zc";
 import { shortenString } from "@/utils";
 import {
+  bestBorrowClearingQuote,
+  BorrowClearingQuote,
   collateralFor,
   coverage,
   dateAtHeight,
@@ -232,11 +235,13 @@ const walletReady = computed(() => wallet.connected || zc.demoMode);
 const walletFor = (m: ZcMarket) => (m === "ERG" ? walletErg.value : walletSigUsd.value);
 const marketBalance = computed(() => walletFor(props.market));
 
-// Live market curve, book & asks scoped to the sidebar's cover & tenor (matches Simple.js)
+// Live market curve, book, asks & offers scoped to the sidebar's cover & tenor (matches Simple.js)
 const sideCurves = ref<ZcCurves | null>(null);
 const sideBook = ref<ZcOrderbook | null>(null);
 const sideAsks = ref<ZcAskSummary[]>([]);
+const sideOffers = ref<ZcOfferSummary[]>([]);
 const lendSim = ref<ZcSimulateResponse | null>(null);
+const borrowSim = ref<ZcSimulateResponse | null>(null);
 const simLoading = ref(false);
 
 let ctxAc: AbortController | null = null;
@@ -247,6 +252,7 @@ async function fetchSidebarMarket() {
     sideCurves.value = null;
     sideBook.value = null;
     sideAsks.value = [];
+    sideOffers.value = [];
     return;
   }
 
@@ -257,7 +263,7 @@ async function fetchSidebarMarket() {
   const matchable = !props.oracleRefreshing;
 
   try {
-    const [curvesRes, bookRes, asksRes] = await Promise.all([
+    const [curvesRes, bookRes, asksRes, offersRes] = await Promise.all([
       zcApi.getCurves(m, { coverage: covBps, kind: "all", matchable, grid: false }, ac.signal),
       zcApi.getOrderbook(
         m,
@@ -280,12 +286,28 @@ async function fetchSidebarMarket() {
             },
             ac.signal
           )
+        : Promise.resolve([]),
+      side.value === "borrow"
+        ? zcApi.listOffers(
+            m,
+            {
+              coverage: covBps,
+              kind: "all",
+              matchable,
+              from: Math.max(DAY_BLOCKS, D.value),
+              to: Math.max(DAY_BLOCKS, D.value),
+              sort: "apr",
+              limit: 30
+            },
+            ac.signal
+          )
         : Promise.resolve([])
     ]);
     if (ac.signal.aborted) return;
     sideCurves.value = curvesRes;
     sideBook.value = bookRes;
     sideAsks.value = asksRes;
+    sideOffers.value = offersRes;
   } catch {
     // keep prior snapshot on transient error
   }
@@ -367,7 +389,9 @@ watch(
 onBeforeUnmount(() => {
   ctxAc?.abort();
   simAc?.abort();
+  borrowSimAc?.abort();
   if (simTimer !== null) window.clearTimeout(simTimer);
+  if (borrowSimTimer !== null) window.clearTimeout(borrowSimTimer);
   if (pulseTimer !== null) window.clearTimeout(pulseTimer);
 });
 
@@ -452,17 +476,34 @@ const offerBody = computed(() => {
 const borrowBidBps = computed(() =>
   activeCurves.value ? lineAt(activeCurves.value.bidLine, D.value) : null
 );
-const autoBorrowBps = computed(() =>
-  borrowBidBps.value == null ? null : Math.ceil(borrowBidBps.value) + 1
-);
+const borrowClearing = computed<BorrowClearingQuote | null>(() => {
+  if (side.value !== "borrow" || !amount.value || !(props.height > 0)) return null;
+  return bestBorrowClearingQuote(sideOffers.value, {
+    market: props.market,
+    principal: amount.value,
+    maturity: maturity.value,
+    height: props.height,
+    cover: cover.value,
+    oracleRefreshing: props.oracleRefreshing,
+    preferredOfferId: matchedOfferId.value
+  });
+});
+const autoBorrowBps = computed(() => {
+  if (borrowClearing.value) return borrowClearing.value.clearingBps;
+  return borrowBidBps.value == null ? null : Math.ceil(borrowBidBps.value) + 1;
+});
 const targetBorrowBps = computed(() =>
   aprIn.value != null ? Math.round(aprIn.value * 100) : autoBorrowBps.value
 );
-const borrowRepayment = computed(() =>
-  amount.value && targetBorrowBps.value != null
-    ? repaymentFor(amount.value, targetBorrowBps.value, D.value, props.market)
-    : null
-);
+const borrowRepayment = computed(() => {
+  if (!amount.value || targetBorrowBps.value == null) return null;
+  const rep = repaymentFor(amount.value, targetBorrowBps.value, D.value, props.market);
+  // In auto mode, guarantee repayment never rounds below the exact fee-inclusive offer clearing amount.
+  if (aprIn.value == null && borrowClearing.value) {
+    return Math.max(rep, borrowClearing.value.clearingRepayment);
+  }
+  return rep;
+});
 const borrowEffBps = computed(() =>
   borrowRepayment.value && amount.value
     ? yieldForPrice(borrowRepayment.value, amount.value, D.value)
@@ -494,12 +535,20 @@ const borrowLiq = computed(() =>
     : null
 );
 
-const borrowFillsNow = computed(
-  () =>
+const borrowFillsNow = computed(() => {
+  if (borrowSim.value) return borrowSim.value.outcome === "full";
+  if (borrowClearing.value && borrowRepayment.value != null) {
+    return borrowRepayment.value >= borrowClearing.value.clearingRepayment;
+  }
+  if (amount.value != null && sideOffers.value.length > 0 && !borrowClearing.value) {
+    return false;
+  }
+  return (
     borrowBidBps.value != null &&
     borrowEffBps.value != null &&
     borrowEffBps.value >= borrowBidBps.value
-);
+  );
+});
 
 const collFree = computed(() =>
   Math.max(0, walletFor(collAsset.value) - (collAsset.value === "ERG" ? 0.05 : 0))
@@ -538,6 +587,47 @@ const orderBody = computed(() => {
     expiryFee: defaultOrderExpFee.value
   });
 });
+
+// Debounced live matcher verification for Borrow orders (accounts for ERG batcherFee, minPrice, slack, etc.)
+let borrowSimTimer: number | null = null;
+let borrowSimAc: AbortController | null = null;
+let borrowSimSeq = 0;
+
+watch(
+  [
+    () => props.connected,
+    () => props.revision,
+    () => props.refreshSeq,
+    side,
+    orderBody
+  ],
+  () => {
+    if (borrowSimTimer !== null) window.clearTimeout(borrowSimTimer);
+    if (borrowSimAc) borrowSimAc.abort();
+
+    const body = orderBody.value;
+    if (!props.connected || side.value !== "borrow" || !body) {
+      borrowSim.value = null;
+      return;
+    }
+
+    const mySeq = ++borrowSimSeq;
+    borrowSim.value = null;
+    borrowSimTimer = window.setTimeout(async () => {
+      const ac = new AbortController();
+      borrowSimAc = ac;
+      try {
+        const res = await zcApi.simulate({ type: "order", ...body }, ac.signal);
+        if (mySeq === borrowSimSeq && !ac.signal.aborted) {
+          borrowSim.value = res;
+        }
+      } catch {
+        // fail-soft to analytical clearing check
+      }
+    }, 150);
+  },
+  { immediate: true }
+);
 
 // ── SELL CALCULATIONS ────────────────────────────────────────────────────────
 const heldPositions = computed<ZcPortfolioPosition[]>(() =>
@@ -691,9 +781,22 @@ const dockTone = computed(() =>
   side.value === "lend" ? "bid" : side.value === "borrow" ? "ask" : "cobalt"
 );
 
+const borrowSliderMax = computed(() => {
+  const peakPct =
+    Math.max(
+      targetBorrowBps.value ?? 0,
+      borrowClearing.value?.clearingBps ?? 0,
+      borrowBidBps.value ?? 0
+    ) / 100;
+  return peakPct > 28 ? Math.ceil((peakPct + 10) / 10) * 10 : 30;
+});
+
+const borrowInputMax = computed(() => Math.max(200, borrowSliderMax.value + 50));
+
 const borrowSliderPct = computed(() => {
-  const v = Math.min(30, Math.max(0, (targetBorrowBps.value ?? 0) / 100));
-  return `${(v / 30) * 100}%`;
+  const max = borrowSliderMax.value;
+  const v = Math.min(max, Math.max(0, (targetBorrowBps.value ?? 0) / 100));
+  return `${(v / max) * 100}%`;
 });
 
 const sellSliderPct = computed(() => {
@@ -723,7 +826,7 @@ function handleBorrowAprInput(e: Event) {
     return;
   }
   const n = Number(raw);
-  if (Number.isFinite(n) && n >= 0 && n <= 200) aprIn.value = n;
+  if (Number.isFinite(n) && n >= 0 && n <= borrowInputMax.value) aprIn.value = n;
 }
 
 function handleSellAprInput(e: Event) {
@@ -842,6 +945,14 @@ function openBorrowPreview() {
         label: "Gross interest",
         value: formatMarketAmount(borrowRepayment.value - amount.value, m)
       },
+      ...(borrowClearing.value && borrowClearing.value.feeImpactBps >= 5
+        ? [
+            {
+              label: "Lender batcher fee",
+              value: `${formatNumber(borrowClearing.value.batcherFee, 3, 0)} ERG (adds +${formatApr(borrowClearing.value.feeImpactBps)} on this size)`
+            }
+          ]
+        : []),
       {
         label: "Collateral locked",
         value: `${formatMarketAmount(collAmount.value, collAsset.value)} (${cover.value + 10}%)`
@@ -1355,7 +1466,7 @@ const fullStudioRoute = computed(() => {
                     type="number"
                     step="0.05"
                     min="0"
-                    max="200"
+                    :max="borrowInputMax"
                     :value="targetBorrowBps != null ? (targetBorrowBps / 100).toFixed(2) : ''"
                     placeholder="0.00"
                     class="sf-mono w-full min-w-0 bg-transparent text-right text-[12px] font-semibold text-[color:var(--sf-ink)] outline-none"
@@ -1369,9 +1480,9 @@ const fullStudioRoute = computed(() => {
             <input
               type="range"
               min="0"
-              max="30"
+              :max="borrowSliderMax"
               step="0.05"
-              :value="Math.min(30, (targetBorrowBps ?? 0) / 100)"
+              :value="Math.min(borrowSliderMax, (targetBorrowBps ?? 0) / 100)"
               aria-label="Adjust borrow APR"
               class="sf-range sidebar-range"
               :style="{ '--range-fill': borrowSliderPct, '--range-color': 'var(--sf-ask)' }"
@@ -1381,11 +1492,20 @@ const fullStudioRoute = computed(() => {
             <div class="sf-mono text-[10.5px]">
               <span :class="borrowFillsNow ? 'text-[color:var(--sf-bid)]' : 'text-[color:var(--sf-ask)]'">
                 <template v-if="borrowEffBps == null" />
+                <template v-else-if="borrowFillsNow && borrowClearing && borrowClearing.feeImpactBps >= 5">
+                  Clears best bid ({{ formatApr(borrowClearing.curveBps) }} + {{ formatNumber(borrowClearing.batcherFee, 3, 0) }} ERG fee) · fills next batch
+                </template>
                 <template v-else-if="borrowFillsNow">
-                  ≥ best bid {{ formatApr(borrowBidBps) }} · fills next batch
+                  ≥ best bid {{ formatApr(borrowClearing?.curveBps ?? borrowBidBps) }} · fills next batch
                 </template>
                 <template v-else-if="borrowBidBps == null">
                   No bid at this maturity yet · rests on market
+                </template>
+                <template v-else-if="borrowClearing != null">
+                  Under clearing rate {{ formatApr(borrowClearing.clearingBps) }}{{ borrowClearing.feeImpactBps >= 5 ? ` (incl. ${formatNumber(borrowClearing.batcherFee, 3, 0)} ERG fee)` : "" }} · rests
+                </template>
+                <template v-else-if="amount != null">
+                  No single offer covers {{ formatMarketAmount(amount, market) }} here · rests
                 </template>
                 <template v-else>
                   Under best bid {{ formatApr(borrowBidBps) }} · rests

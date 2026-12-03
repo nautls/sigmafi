@@ -186,6 +186,132 @@ export function offerYieldAt(offer: ZcOfferSummary, blocks: number): number | nu
   return Math.max(offer.minYieldBps, c == null ? offer.minYieldBps : c);
 }
 
+export interface BorrowClearingQuote {
+  offerId: string;
+  /** Raw curve yield (bps) required by the offer before ERG batcher-fee amortization. */
+  curveBps: number;
+  /** Headline APR (bps) on `principal` needed to clear `offerCost` across the 3-block slack window. */
+  clearingBps: number;
+  /** Minimum repayment (in market units) that clears the offer's curve & fee cost. */
+  clearingRepayment: number;
+  /** Batcher fee included in ERG offerCost (0 for token/SigUSD offers). */
+  batcherFee: number;
+  /** Extra headline APR (bps) added by amortizing the ERG batcher fee over principal & duration. */
+  feeImpactBps: number;
+}
+
+const BORROW_QUOTE_SLACK_BLOCKS = 3;
+
+/**
+ * Computes the cheapest live LendOffer clearing quote for a fixed-maturity borrow order.
+ *
+ * Mirrors on-chain `offerRefusal` / `OfferCurve.accepts`:
+ *  - On ERG offers, `offerCost = principal + batcherFee`, so small/short-term borrows need a
+ *    higher headline APR on `principal` to deliver the offer's required yield on `offerCost`.
+ *  - Evaluates the full 3-block `slackAt` window (`height + 1 .. height + 3`) with a +1 bps
+ *    buffer so minor block progression during wallet signing does not invalidate the match.
+ */
+export function bestBorrowClearingQuote(
+  offers: readonly ZcOfferSummary[],
+  opts: {
+    market: ZcMarket;
+    principal: number;
+    maturity: number;
+    height: number;
+    cover: number;
+    oracleRefreshing?: boolean;
+    preferredOfferId?: string | null;
+  }
+): BorrowClearingQuote | null {
+  const { market, principal, maturity, height, cover, oracleRefreshing, preferredOfferId } = opts;
+  if (!(principal > 0 && height > 0 && maturity > height + 1)) return null;
+
+  const D = Math.max(1, maturity - height);
+
+  const evaluate = (o: ZcOfferSummary): BorrowClearingQuote | null => {
+    const usable = o.ok || (!!oracleRefreshing && isOracleRefreshingOnly(o));
+    if (!usable) return null;
+    if (o.floor > cover) return null;
+    if (o.capital < principal) return null;
+    if (o.minPrice != null && principal < o.minPrice) return null;
+    if (
+      market === "SigUSD" &&
+      o.tokenBudget?.originalCapital &&
+      o.tokenBudget.minFillBps &&
+      principal * 10_000 < o.tokenBudget.originalCapital * o.tokenBudget.minFillBps
+    ) {
+      return null;
+    }
+
+    const at = height + 1;
+    if (at >= o.expiry) return null;
+    const slackAt = Math.max(at, Math.min(height + BORROW_QUOTE_SLACK_BLOCKS, o.expiry - 1));
+    const remEarly = maturity - at;
+    const remLate = maturity - slackAt;
+    if (remEarly <= 0 || remLate < o.minBlocks || remEarly > o.maxBlocks) return null;
+
+    const batcherFee = market === "ERG" ? Math.max(0, o.fee || 0) : 0;
+    const cost = principal + batcherFee;
+    if (!(cost > 0)) return null;
+
+    let maxRawRepay = 0;
+    let curveAtEarly: number | null = null;
+    for (let hCheck = at; hCheck <= slackAt; hCheck++) {
+      const remCheck = maturity - hCheck;
+      const reqBps = offerYieldAt(o, remCheck);
+      if (reqBps == null) return null;
+      if (hCheck === at) curveAtEarly = reqBps;
+      const needed = cost * (1 + ((reqBps + 1) / 10_000) * (remCheck / YEAR_BLOCKS));
+      if (needed > maxRawRepay) maxRawRepay = needed;
+    }
+
+    const curveBps = curveAtEarly ?? offerYieldAt(o, D) ?? o.minYieldBps;
+    // Also guard current-height remaining blocks so the displayed rate never dips under curve at D
+    const neededNow = cost * (1 + ((curveBps + 1) / 10_000) * (D / YEAR_BLOCKS));
+    if (neededNow > maxRawRepay) maxRawRepay = neededNow;
+
+    const clearingRepayment = roundUp(maxRawRepay, market);
+    const rawClearingBps = yieldForPrice(clearingRepayment, principal, D);
+    if (rawClearingBps == null || !Number.isFinite(rawClearingBps)) return null;
+
+    let clearingBps = Math.ceil(rawClearingBps);
+    if (repaymentFor(principal, clearingBps, D, market) < clearingRepayment) {
+      clearingBps += 1;
+    }
+
+    return {
+      offerId: o.id,
+      curveBps,
+      clearingBps,
+      clearingRepayment,
+      batcherFee,
+      feeImpactBps: batcherFee > 0 ? Math.max(0, clearingBps - Math.ceil(curveBps)) : 0
+    };
+  };
+
+  if (preferredOfferId) {
+    const target = offers.find((o) => o.id === preferredOfferId);
+    if (target) {
+      const q = evaluate(target);
+      if (q) return q;
+    }
+  }
+
+  let best: BorrowClearingQuote | null = null;
+  for (const o of offers) {
+    const q = evaluate(o);
+    if (!q) continue;
+    if (
+      !best ||
+      q.clearingRepayment < best.clearingRepayment ||
+      (q.clearingRepayment === best.clearingRepayment && q.clearingBps < best.clearingBps)
+    ) {
+      best = q;
+    }
+  }
+  return best;
+}
+
 export function windowYieldAt(ask: ZcAskSummary, blocks: number): number | null {
   if (!ask.window || blocks < ask.window.min || blocks > ask.window.max) return null;
   const cap = ask.cap ?? 0;

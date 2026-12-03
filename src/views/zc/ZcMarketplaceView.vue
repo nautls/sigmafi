@@ -711,7 +711,9 @@ function prefillFromOffer(offer: ZcOfferSummary, side: "borrow" | "sell") {
     side,
     days: Math.max(7, Math.round(targetD / DAY_BLOCKS)),
     cover: offer.floor,
-    aprPct: Number((reqBps / 100).toFixed(2)),
+    // For borrow, keep auto mode so MarketSimpleSidebar computes the fee-inclusive clearing APR
+    // against this offer for whatever borrow amount the user enters.
+    ...(side === "sell" ? { aprPct: Number((reqBps / 100).toFixed(2)) } : {}),
     matchOfferId: offer.id
   };
 
