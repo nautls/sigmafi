@@ -20,6 +20,7 @@ import ZcInteractiveChart, {
   ChartReadout
 } from "./ZcInteractiveChart.vue";
 import ZcOrderMark from "./ZcOrderMark.vue";
+import MarketCoin from "@/components/MarketCoin.vue";
 import { zcApi } from "@/services/zcApi";
 import {
   ZcAskSummary,
@@ -588,6 +589,7 @@ function onCardPointerMove(e: MouseEvent) {
         <section
           class="simple-intro sf-rise relative overflow-hidden rounded-[26px] rounded-tl-[8px] px-5 py-6 sm:px-7 sm:py-7"
           :data-tone="activeTone"
+          @mousemove="onCardPointerMove"
         >
           <div class="intro-orb-primary" aria-hidden="true" />
           <div class="intro-orb-secondary" aria-hidden="true" />
@@ -603,14 +605,25 @@ function onCardPointerMove(e: MouseEvent) {
           </svg>
 
           <div class="relative z-10 flex flex-col gap-5">
-            <div class="max-w-[560px]">
-              <h1 class="sf-serif simple-headline text-[color:var(--sf-ink)]">
-                <span class="block">{{ headCopy.line1 }}</span>
-                <em class="simple-shimmer block" :data-tone="activeTone">{{ headCopy.line2 }}</em>
-              </h1>
-              <p class="mt-3.5 max-w-[50ch] text-[14px] leading-[1.72] text-[color:var(--sf-ink-2)]">
-                {{ headCopy.caption }}
-              </p>
+            <div class="flex flex-wrap items-start justify-between gap-4">
+              <div class="max-w-[560px]">
+                <h1 class="sf-serif simple-headline text-[color:var(--sf-ink)]">
+                  <span class="block">{{ headCopy.line1 }}</span>
+                  <em class="simple-shimmer block" :data-tone="activeTone">{{ headCopy.line2 }}</em>
+                </h1>
+                <p class="mt-3.5 max-w-[50ch] text-[14px] leading-[1.72] text-[color:var(--sf-ink-2)]">
+                  {{ headCopy.caption }}
+                </p>
+              </div>
+
+              <div
+                class="inline-flex shrink-0 items-center gap-2 rounded-full border border-[color:var(--sf-line-strong)] bg-[color:var(--sf-card-glass)] px-2.5 py-1 backdrop-blur-sm"
+              >
+                <market-coin :market="market" :size="18" bare />
+                <span class="sf-mono text-[11px] font-semibold text-[color:var(--sf-ink)]">
+                  {{ market }} Market
+                </span>
+              </div>
             </div>
 
             <div class="flex flex-wrap items-center gap-3">
@@ -1104,23 +1117,72 @@ function onCardPointerMove(e: MouseEvent) {
    1. Editorial Hero Stage (Tone-Reactive Lighting & Contours)
    ============================================================ */
 .simple-intro {
+  --intro-spot-rgb: var(--sf-bid-rgb);
   background: var(--sf-card-glass);
   border: 1px solid var(--sf-line-strong);
   box-shadow: var(--sf-rim-top), var(--sf-shadow-card);
   backdrop-filter: blur(14px);
-  transition: border-color 0.32s var(--sf-ease);
+  transition:
+    border-color 0.32s var(--sf-ease),
+    box-shadow 0.32s var(--sf-ease);
+}
+
+.simple-intro::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 1;
+  opacity: 0;
+  transition: opacity 0.32s var(--sf-ease);
+  background: radial-gradient(
+    520px circle at var(--spot-x, 50%) var(--spot-y, 24%),
+    rgba(var(--intro-spot-rgb), 0.14),
+    transparent 68%
+  );
+}
+
+:global(.dark) .simple-intro::before {
+  background: radial-gradient(
+    520px circle at var(--spot-x, 50%) var(--spot-y, 24%),
+    rgba(var(--intro-spot-rgb), 0.2),
+    transparent 68%
+  );
+}
+
+.simple-intro:hover {
+  box-shadow: var(--sf-rim-top), var(--sf-shadow-card-hover);
+}
+
+.simple-intro:hover::before {
+  opacity: 1;
 }
 
 .simple-intro[data-tone="bid"] {
+  --intro-spot-rgb: var(--sf-bid-rgb);
   border-color: rgba(var(--sf-bid-rgb), 0.24);
 }
 
+.simple-intro[data-tone="bid"]:hover {
+  border-color: var(--sf-line-bid);
+}
+
 .simple-intro[data-tone="ask"] {
+  --intro-spot-rgb: var(--sf-ask-rgb);
   border-color: rgba(var(--sf-ask-rgb), 0.26);
 }
 
+.simple-intro[data-tone="ask"]:hover {
+  border-color: var(--sf-line-ask);
+}
+
 .simple-intro[data-tone="cobalt"] {
+  --intro-spot-rgb: var(--sf-cobalt-rgb);
   border-color: rgba(var(--sf-cobalt-rgb), 0.28);
+}
+
+.simple-intro[data-tone="cobalt"]:hover {
+  border-color: var(--sf-line-cobalt);
 }
 
 .intro-beam-top {
