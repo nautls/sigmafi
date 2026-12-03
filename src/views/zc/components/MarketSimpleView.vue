@@ -256,20 +256,28 @@ async function fetchRecentFills() {
   }
   const ac = new AbortController();
   fillsAc = ac;
+  const m = props.market;
   const fromHeight = props.height > 0 ? Math.max(0, props.height - 5040) : 0;
   try {
     const res = await zcApi.listFillsResult(
-      props.market,
+      m,
       { fromHeight, limit: 200 },
       ac.signal
     );
-    if (!ac.signal.aborted) {
+    if (!ac.signal.aborted && props.market === m && res.status === "ready") {
       fills.value = res.items;
     }
   } catch {
     // fail-soft if fills history is unavailable
   }
 }
+
+watch(
+  () => props.market,
+  () => {
+    fills.value = [];
+  }
+);
 
 watch(
   [

@@ -215,8 +215,16 @@ const offersState = reactive({
 });
 
 const fillsState = reactive({
-  items: [] as ZcFillSummary[],
+  rawItems: [] as ZcFillSummary[],
   status: "ready" as string
+});
+
+const displayedFills = computed<ZcFillSummary[]>(() => {
+  const k = activeFilters.value.kind;
+  if (k === "new") return fillsState.rawItems.filter((x) => x.kind === "new");
+  if (k === "shares") return fillsState.rawItems.filter((x) => x.kind === "shares");
+  if (k === "resale") return fillsState.rawItems.filter((x) => x.kind !== "new");
+  return fillsState.rawItems;
 });
 
 const tokenMap = reactive<Record<string, ZcTokenMeta>>({});
@@ -258,6 +266,7 @@ async function resolveCollateralTokens(asks: ZcAskSummary[]) {
 }
 
 let fetchAc: AbortController | null = null;
+let fillsAc: AbortController | null = null;
 
 async function fetchRateBook() {
   if (fetchAc) fetchAc.abort();
@@ -269,7 +278,6 @@ async function fetchRateBook() {
     asksState.total = 0;
     offersState.items = [];
     offersState.total = 0;
-    fillsState.items = [];
     return;
   }
 
@@ -294,15 +302,12 @@ async function fetchRateBook() {
         }
     : {};
 
-  const fromHeight = zc.height > 0 ? Math.max(0, zc.height - 7200) : 0;
-  const apiFillKind = k === "new" || k === "shares" ? k : undefined;
-
   bookLoading.value = true;
   asksState.loading = true;
   offersState.loading = true;
 
   try {
-    const [curvesRes, obRes, asksPage, offersPage, fillsRes] = await Promise.all([
+    const [curvesRes, obRes, asksPage, offersPage] = await Promise.all([
       zcApi.getCurves(
         m,
         { coverage: covBps, kind: k, matchable: queryMatchable, grid: g },
@@ -339,14 +344,7 @@ async function fetchRateBook() {
           limit: 100
         },
         ac.signal
-      ),
-      zcApi
-        .listFillsResult(m, { fromHeight, kind: apiFillKind, limit: 200 }, ac.signal)
-        .catch(() => ({
-          items: [] as ZcFillSummary[],
-          status: "not-configured",
-          indexedTo: null
-        }))
+      )
     ]);
 
     if (ac.signal.aborted) return;
@@ -374,10 +372,6 @@ async function fetchRateBook() {
     offersState.next = offersPage.next;
     offersState.pendingHidden = offersPage.pendingLeftOut;
 
-    fillsState.items =
-      k === "resale" ? fillsRes.items.filter((x) => x.kind !== "new") : fillsRes.items;
-    fillsState.status = fillsRes.status;
-
     void resolveCollateralTokens(filteredAsks);
   } catch (err) {
     if ((err as Error)?.name === "AbortError") return;
@@ -389,6 +383,56 @@ async function fetchRateBook() {
     }
   }
 }
+
+async function fetchFills() {
+  if (fillsAc) fillsAc.abort();
+
+  if (!zc.connected) {
+    fillsState.rawItems = [];
+    fillsState.status = "ready";
+    return;
+  }
+
+  const ac = new AbortController();
+  fillsAc = ac;
+  const m = zc.activeMarket;
+  const fromHeight = zc.height > 0 ? Math.max(0, zc.height - 7200) : 0;
+
+  try {
+    const fillsRes = await zcApi
+      .listFillsResult(m, { fromHeight, limit: 200 }, ac.signal)
+      .catch(() => ({
+        items: [] as ZcFillSummary[],
+        status: "not-configured",
+        indexedTo: null
+      }));
+    if (ac.signal.aborted || zc.activeMarket !== m) return;
+    if (fillsRes.status === "ready") {
+      fillsState.rawItems = fillsRes.items;
+      fillsState.status = fillsRes.status;
+    } else if (fillsState.rawItems.length === 0) {
+      fillsState.status = fillsRes.status;
+    }
+  } catch (err) {
+    if ((err as Error)?.name === "AbortError") return;
+  }
+}
+
+watch(
+  () => zc.activeMarket,
+  () => {
+    fillsState.rawItems = [];
+    fillsState.status = "ready";
+  }
+);
+
+watch(
+  [() => zc.connected, () => zc.revision, () => zc.refreshSeq, () => zc.activeMarket],
+  () => {
+    void fetchFills();
+  },
+  { immediate: true }
+);
 
 watch(
   [
@@ -541,6 +585,7 @@ onBeforeUnmount(() => {
   document.removeEventListener("mousedown", onDocClick);
   document.removeEventListener("keydown", onEscKey);
   fetchAc?.abort();
+  fillsAc?.abort();
   lookupAc?.abort();
 });
 
@@ -1060,7 +1105,7 @@ const pulse = computed(() => {
             :orderbook="orderbook"
             :asks="asksState.items"
             :offers="offersState.items"
-            :fills="fillsState.items"
+            :fills="displayedFills"
             :fills-status="fillsState.status"
             :height="zc.height"
             :connected="zc.connected"
@@ -1098,7 +1143,7 @@ const pulse = computed(() => {
             :offers-next="offersState.next"
             :offers-pending-hidden="offersState.pendingHidden"
             :offers-loading="offersState.loading"
-            :fills="fillsState.items"
+            :fills="displayedFills"
             :fills-status="fillsState.status"
             :selected-id="selected?.id ?? null"
             :search-query="zc.searchQuery"
@@ -1119,7 +1164,7 @@ const pulse = computed(() => {
       <div class="min-h-0 lg:col-span-6 xl:col-span-1">
         <order-ladder-panel
           :book="orderbook"
-          :fills="fillsState.items"
+          :fills="displayedFills"
           :fills-status="fillsState.status"
           :height="zc.height"
           :market="zc.activeMarket"

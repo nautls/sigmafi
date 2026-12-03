@@ -18,8 +18,11 @@ export const DEFAULT_TESTNET_EXPLORER_URL = "https://api-testnet.ergoplatform.co
 const BOX_PAGE_SIZE = 500;
 const MAX_SCAN_PAGES = 10;
 const TX_ADDR_PAGE_SIZE = 100;
-const TREE_CONCURRENCY = 6;
+const TREE_CONCURRENCY = 4;
 const ITEM_CONCURRENCY = 8;
+/** ErgoScan enforces "At most 2 history pages at once per client". */
+const HISTORY_CONCURRENCY = 2;
+const MAX_RATE_LIMIT_RETRIES = 2;
 const REQUEST_TIMEOUT_MS = 15_000;
 
 interface ExplorerRawAsset {
@@ -245,9 +248,74 @@ async function mapPool<T, R>(
   return out;
 }
 
+function makeAbortError(): Error {
+  const err = new Error("Aborted");
+  err.name = "AbortError";
+  return err;
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(makeAbortError());
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(makeAbortError());
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function parseRetryAfterMs(header: string | null): number | null {
+  if (!header) return null;
+  const seconds = Number(header.trim());
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return Math.min(2_500, Math.max(300, Math.round(seconds * 1_000)));
+  }
+  return null;
+}
+
+class AsyncSemaphore {
+  private active = 0;
+  private readonly queue: Array<() => void> = [];
+
+  constructor(private readonly limit: number) {}
+
+  async run<T>(signal: AbortSignal | undefined, fn: () => Promise<T>): Promise<T> {
+    if (signal?.aborted) throw makeAbortError();
+    if (this.active >= this.limit) {
+      await new Promise<void>((resolve, reject) => {
+        const wake = () => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        };
+        const onAbort = () => {
+          const idx = this.queue.indexOf(wake);
+          if (idx >= 0) this.queue.splice(idx, 1);
+          reject(makeAbortError());
+        };
+        this.queue.push(wake);
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+    }
+    this.active++;
+    try {
+      return await fn();
+    } finally {
+      this.active--;
+      const next = this.queue.shift();
+      if (next) next();
+    }
+  }
+}
+
 export class ZcExplorerClient implements ZcChainClient {
   private endpoint: string;
   private readonly expectedNetwork: string | null;
+  private readonly historyLimiter = new AsyncSemaphore(HISTORY_CONCURRENCY);
 
   constructor(endpoint = DEFAULT_MAINNET_EXPLORER_URL, expectedNetwork?: string | null) {
     this.endpoint = normalizeExplorerUrl(endpoint);
@@ -262,12 +330,16 @@ export class ZcExplorerClient implements ZcChainClient {
     this.endpoint = normalizeExplorerUrl(url);
   }
 
-  private async getJson<T>(
+  private async fetchOnce<T>(
+    base: string,
     path: string,
     signal?: AbortSignal,
     allowNotFound = false
-  ): Promise<T | null> {
-    const url = `${this.endpoint}${path}`;
+  ): Promise<
+    | { ok: true; data: T | null }
+    | { ok: false; status: number; retryAfterMs: number | null; text: string }
+  > {
+    const url = `${base}${path}`;
     const timeout = withTimeoutSignal(signal, REQUEST_TIMEOUT_MS);
     let res: Response;
     try {
@@ -287,18 +359,73 @@ export class ZcExplorerClient implements ZcChainClient {
     }
     timeout.cleanup();
 
-    if (res.status === 404 && allowNotFound) return null;
+    if (res.status === 404 && allowNotFound) return { ok: true, data: null };
 
     const text = await res.text();
     if (!res.ok) {
-      throw new ZcApiError(`Ergo Explorer API HTTP ${res.status}`, res.status, text);
+      return {
+        ok: false,
+        status: res.status,
+        retryAfterMs: parseRetryAfterMs(res.headers.get("retry-after")),
+        text
+      };
     }
 
     try {
-      return text ? parseExplorerJson<T>(text) : null;
+      return { ok: true, data: text ? parseExplorerJson<T>(text) : null };
     } catch (err) {
       throw new ZcApiError("Invalid JSON from Ergo Explorer API", 502, err);
     }
+  }
+
+  private async getJson<T>(
+    path: string,
+    signal?: AbortSignal,
+    allowNotFound = false
+  ): Promise<T | null> {
+    let lastFailure: { status: number; text: string } | null = null;
+
+    for (let attempt = 0; attempt <= MAX_RATE_LIMIT_RETRIES; attempt++) {
+      const result = await this.fetchOnce<T>(this.endpoint, path, signal, allowNotFound);
+      if (result.ok) return result.data;
+
+      lastFailure = { status: result.status, text: result.text };
+      const retryable = result.status === 429 || result.status === 503;
+      if (!retryable || attempt >= MAX_RATE_LIMIT_RETRIES) break;
+
+      const baseDelay = result.retryAfterMs ?? (attempt === 0 ? 450 : 1_000);
+      const jitter = Math.round(Math.random() * 120);
+      await sleepAbortable(baseDelay + jitter, signal);
+    }
+
+    // Fail over once to official Ergo Explorer when default ErgoScan is rate-limited/unavailable.
+    const canFailOver =
+      this.endpoint === DEFAULT_MAINNET_EXPLORER_URL &&
+      lastFailure !== null &&
+      (lastFailure.status === 429 ||
+        lastFailure.status === 502 ||
+        lastFailure.status === 503 ||
+        lastFailure.status === 504);
+
+    if (canFailOver) {
+      try {
+        const fallback = await this.fetchOnce<T>(
+          OFFICIAL_MAINNET_EXPLORER_URL,
+          path,
+          signal,
+          allowNotFound
+        );
+        if (fallback.ok) return fallback.data;
+      } catch (err) {
+        if (signal?.aborted || (err as Error)?.name === "AbortError") throw err;
+      }
+    }
+
+    throw new ZcApiError(
+      `Ergo Explorer API HTTP ${lastFailure?.status ?? 500}`,
+      lastFailure?.status ?? 500,
+      lastFailure?.text ?? ""
+    );
   }
 
   async fetchStateAndOracle(
@@ -423,22 +550,28 @@ export class ZcExplorerClient implements ZcChainClient {
     const dedup = new Map<string, ChainTransaction>();
     const clampedMin = Math.max(0, Math.floor(minHeight));
 
-    await mapPool(addresses, Math.min(3, addresses.length), async (addr) => {
+    await mapPool(addresses, Math.min(HISTORY_CONCURRENCY, addresses.length), async (addr) => {
       for (let page = 0; page < maxPages; page++) {
         const offset = page * TX_ADDR_PAGE_SIZE;
-        const data = await this.getJson<ExplorerPage<ExplorerRawTx>>(
-          `/addresses/${encodeURIComponent(addr)}/transactions?fromHeight=${clampedMin}&offset=${offset}&limit=${TX_ADDR_PAGE_SIZE}`,
-          signal,
-          true
+        const data = await this.historyLimiter.run(signal, () =>
+          this.getJson<ExplorerPage<ExplorerRawTx>>(
+            `/addresses/${encodeURIComponent(addr)}/transactions?fromHeight=${clampedMin}&offset=${offset}&limit=${TX_ADDR_PAGE_SIZE}`,
+            signal,
+            true
+          )
         );
         const rows = data?.items ?? [];
+        let reachedOlder = false;
         for (const row of rows) {
           const tx = mapExplorerTx(row);
+          if (tx.inclusionHeight > 0 && tx.inclusionHeight < clampedMin) {
+            reachedOlder = true;
+          }
           if (tx.transactionId && tx.inclusionHeight >= clampedMin && !dedup.has(tx.transactionId)) {
             dedup.set(tx.transactionId, tx);
           }
         }
-        if (rows.length < TX_ADDR_PAGE_SIZE) break;
+        if (rows.length < TX_ADDR_PAGE_SIZE || reachedOlder) break;
       }
     });
 

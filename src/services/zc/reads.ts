@@ -296,6 +296,42 @@ export interface ZcHistoricalCompanionConfig {
   readonly endpoint?: string;
 }
 
+const FILL_CACHE_MIN_WINDOW_BLOCKS = 7_200;
+const FILL_CACHE_BUFFER_BLOCKS = 360;
+
+function makeAbortError(): Error {
+  const err = new Error("Aborted");
+  err.name = "AbortError";
+  return err;
+}
+
+function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(makeAbortError());
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(makeAbortError());
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
+function liveSnapshotKey(live: LiveZcSnapshot): string {
+  const confirmedIds = live.confirmedBoxes.map((b) => b.boxId).sort();
+  const pendingIds = live.pendingBoxes.map((b) => b.boxId).sort();
+  return `${live.state.blockId}|${live.confirmedOracle?.box.boxId ?? ""}|${
+    live.refreshPending ? "1" : "0"
+  }|${confirmedIds.join(",")}|p:${pendingIds.join(",")}`;
+}
+
 export class ZcGraphqlEngine {
   private transport: ZcChainTransport;
   private client: ZcChainClient;
@@ -305,13 +341,18 @@ export class ZcGraphqlEngine {
   private historicalEndpoint: string;
   private liveStarted = false;
   private liveBuildChain: Promise<void> = Promise.resolve();
+  private lastAppliedLiveKey: string | null = null;
   private readonly snapshotListeners = new Set<() => void>();
   readonly resolver: ZcResolver;
   private walletProvider: ZcWalletProvider = () => EMPTY_WALLET;
   private snapshot: SnapshotState | null = null;
   private revision = 0;
   private inFlightRefresh: Promise<SnapshotState> | null = null;
-  private fillsCache = new Map<string, RawFill[]>();
+  private fillsCache = new Map<string, { fetchedFromHeight: number; items: RawFill[] }>();
+  private inFlightFills = new Map<
+    string,
+    { fetchedFromHeight: number; promise: Promise<RawFill[]> }
+  >();
   private fillsEpoch = 0;
   private fillsDirty = true;
 
@@ -486,9 +527,11 @@ export class ZcGraphqlEngine {
 
   reset(): void {
     this.snapshot = null;
+    this.lastAppliedLiveKey = null;
     this.revision = 0;
     this.inFlightRefresh = null;
     this.fillsCache.clear();
+    this.inFlightFills.clear();
     this.fillsEpoch++;
     this.fillsDirty = true;
     this.resolver.clearTransient();
@@ -538,6 +581,11 @@ export class ZcGraphqlEngine {
     forceFillsDirty = false
   ): Promise<SnapshotState> {
     const prev = this.snapshot;
+    const liveKey = liveSnapshotKey(live);
+    if (!forceFillsDirty && !live.fillsDirty && prev && this.lastAppliedLiveKey === liveKey) {
+      return prev;
+    }
+
     const entries = new Map<string, ZcEntry>();
     for (const box of live.confirmedBoxes) {
       const record = readZcBox(box);
@@ -599,6 +647,7 @@ export class ZcGraphqlEngine {
 
     if (live.fillsDirty || forceFillsDirty) {
       this.fillsCache.clear();
+      this.inFlightFills.clear();
       this.fillsEpoch++;
       this.fillsDirty = true;
     }
@@ -610,6 +659,7 @@ export class ZcGraphqlEngine {
       batchRuns: new Map()
     };
     this.snapshot = next;
+    this.lastAppliedLiveKey = liveKey;
     return next;
   }
 
@@ -669,7 +719,18 @@ export class ZcGraphqlEngine {
         if (this.hergmesClient !== source) {
           throw new ZcApiError("Chain transport changed while connecting.", 0);
         }
-        return this.applyLiveSnapshot(liveSnap, signal, force);
+        // Serialize through liveBuildChain so initial push & refresh() never race into warmForBook concurrently.
+        const applied = this.liveBuildChain.then(() => {
+          if (this.hergmesClient !== source) {
+            throw new ZcApiError("Chain transport changed while connecting.", 0);
+          }
+          return this.applyLiveSnapshot(liveSnap, undefined, force);
+        });
+        this.liveBuildChain = applied.then(
+          () => undefined,
+          () => undefined
+        );
+        return awaitWithAbort(applied, signal);
       })();
 
       this.inFlightRefresh = run;
@@ -739,6 +800,7 @@ export class ZcGraphqlEngine {
 
       if (prev && prev.book.blockId !== state.blockId) {
         this.fillsCache.clear();
+        this.inFlightFills.clear();
         this.fillsEpoch++;
         this.fillsDirty = true;
       }
@@ -1750,10 +1812,55 @@ export class ZcGraphqlEngine {
     fromHeight: number,
     signal?: AbortSignal
   ): Promise<RawFill[]> {
-    const cacheKey = `${this.fillsEpoch}:${market}:${fromHeight}`;
+    const epoch = this.fillsEpoch;
+    const cacheKey = `${epoch}:${market}`;
     const hit = this.fillsCache.get(cacheKey);
-    if (hit) return hit;
+    if (hit && hit.fetchedFromHeight <= fromHeight) {
+      return hit.items.filter((f) => f.height >= fromHeight);
+    }
 
+    const pending = this.inFlightFills.get(cacheKey);
+    if (pending && pending.fetchedFromHeight <= fromHeight) {
+      const items = await awaitWithAbort(pending.promise, signal);
+      return items.filter((f) => f.height >= fromHeight);
+    }
+
+    // Fetch at least the shared 10-day + buffer superset so Market (7d), Yield Curve (10d),
+    // and tip advances without fill-address changes all slice out of one cached scan.
+    const defaultFloor = Math.max(
+      0,
+      snap.book.height - FILL_CACHE_MIN_WINDOW_BLOCKS - FILL_CACHE_BUFFER_BLOCKS
+    );
+    const scanFrom = Math.min(fromHeight, defaultFloor);
+
+    const run = this.scanFillsFromHeight(snap, market, scanFrom);
+    const entry = { fetchedFromHeight: scanFrom, promise: run };
+    this.inFlightFills.set(cacheKey, entry);
+
+    void run
+      .then((sorted) => {
+        if (this.fillsEpoch === epoch) {
+          const cur = this.fillsCache.get(cacheKey);
+          if (!cur || scanFrom <= cur.fetchedFromHeight) {
+            this.fillsCache.set(cacheKey, { fetchedFromHeight: scanFrom, items: sorted });
+          }
+        }
+      })
+      .finally(() => {
+        if (this.inFlightFills.get(cacheKey) === entry) {
+          this.inFlightFills.delete(cacheKey);
+        }
+      });
+
+    const all = await awaitWithAbort(run, signal);
+    return all.filter((f) => f.height >= fromHeight);
+  }
+
+  private async scanFillsFromHeight(
+    snap: SnapshotState,
+    market: ZcMarket,
+    fromHeight: number
+  ): Promise<RawFill[]> {
     const netType = snap.network === "testnet" ? Network.Testnet : Network.Mainnet;
     const addresses = [
       getZcScriptAddress(getZcScript("Bond", market), netType),
@@ -1761,7 +1868,7 @@ export class ZcGraphqlEngine {
       getZcScriptAddress(getZcScript("PricedAsk", market), netType)
     ];
 
-    const txs = await this.gql.fetchTransactionsByAddresses(addresses, fromHeight, 8, signal);
+    const txs = await this.gql.fetchTransactionsByAddresses(addresses, fromHeight, 8);
 
     const bondFacts = new Map<string, BondFacts>();
     const shareFacts = new Map<string, { asset: string; shares: bigint }>();
@@ -1823,7 +1930,7 @@ export class ZcGraphqlEngine {
     }
 
     if (missingTokens.size > 0) {
-      await this.resolver.resolveOrigins(Array.from(missingTokens), snap.book.height, signal);
+      await this.resolver.resolveOrigins(Array.from(missingTokens), snap.book.height);
       const bondFillTxIds = new Set<string>();
       for (const tid of missingTokens) {
         const orig = this.resolver.knownOrigin(tid);
@@ -1837,7 +1944,7 @@ export class ZcGraphqlEngine {
         ) {
           shareFacts.set(tid, { asset: orig.held.tokenId, shares: orig.terms[0] });
           if (!bondFacts.has(orig.held.tokenId)) {
-            await this.resolver.resolveOrigins([orig.held.tokenId], snap.book.height, signal);
+            await this.resolver.resolveOrigins([orig.held.tokenId], snap.book.height);
             const bOrig = this.resolver.knownOrigin(orig.held.tokenId);
             if (bOrig && (bOrig.kind === "Order" || bOrig.kind === "PricedOrder")) {
               bondFillTxIds.add(bOrig.txId);
@@ -1846,10 +1953,7 @@ export class ZcGraphqlEngine {
         }
       }
       if (bondFillTxIds.size > 0) {
-        const fillTxs = await this.gql.fetchTransactionsByIds(
-          Array.from(bondFillTxIds),
-          signal
-        );
+        const fillTxs = await this.gql.fetchTransactionsByIds(Array.from(bondFillTxIds));
         for (const ftx of fillTxs.values()) {
           const out1 = ftx.outputs[1];
           const b = out1 ? readZcBox(out1) : null;
@@ -1983,7 +2087,6 @@ export class ZcGraphqlEngine {
     const sorted = Array.from(byId.values()).sort(
       (a, b) => b.height - a.height || cmpStr(a.id, b.id)
     );
-    this.fillsCache.set(cacheKey, sorted);
     return sorted;
   }
 

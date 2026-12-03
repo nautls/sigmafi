@@ -55,6 +55,7 @@ import {
   ZC_SCRIPTS
 } from "../contracts";
 import { ZcApiError } from "../errors";
+import { ZcExplorerClient } from "../explorerClient";
 import {
   DEFAULT_MAINNET_HERGMES_URL,
   HergmesRelayLike,
@@ -1724,7 +1725,151 @@ async function main(): Promise<void> {
     hergmes.dispose();
   });
 
-  console.log("\nAll 13 SigmaFi V2 Hergmes verification suites passed!");
+  await runSuite("14. Fills latency fixes: resolver dedup, Explorer 2-page limiter + 429 retry & superset fills cache", async () => {
+    // 14a. Concurrent ZcResolver.resolveOrigins & resolveDisclosures deduplicate identical in-flight calls
+    const hist = new MockHistoricalClient();
+    const orderScript = getZcScript("Order", "ERG");
+    const partyTree = `0008cd02${"55".repeat(32)}`;
+    const partyHash = hex.encode(blake2b256(hex.decode(partyTree)));
+    const liqHash = "caa76cff5dc32ccc9546daa3025f4a051690d5970528ce9198b63fd3a76ba8fb";
+    const originId = hexId("e14");
+    const discTxId = hexId("e15");
+
+    const slowOriginBox: ChainBox = {
+      boxId: originId,
+      transactionId: discTxId,
+      value: 20_000_000_000n,
+      index: 0,
+      creationHeight: 1_500_000,
+      settlementHeight: 1_500_000,
+      ergoTree: orderScript.ergoTreeHex,
+      assets: [],
+      additionalRegisters: {
+        R4: encodeLongs([12_000_000_000n, 10_000_000_000n, 1_500_000n, 1_510_000n, 1_505_000n, 5_000_000n, 0n]),
+        R5: encodeTokenPairs([]),
+        R6: encodeBytes(hex.decode(partyHash)),
+        R7: encodeBytes(hex.decode(liqHash))
+      },
+      spentTransactionId: hexId("e16"),
+      spendingHeight: 1_500_002
+    };
+    hist.boxesResult.set(originId, slowOriginBox);
+    hist.txsResult.set(discTxId, {
+      transactionId: discTxId,
+      inclusionHeight: 1_500_000,
+      timestamp: 1_700_000_000_000,
+      inputs: [{ boxId: hexId("001"), index: 0, extension: {}, box: null }],
+      dataInputs: [],
+      outputs: [{ ...slowOriginBox, boxId: hexId("002"), ergoTree: partyTree }]
+    });
+
+    const origFetchBoxes = hist.fetchBoxesByIds.bind(hist);
+    hist.fetchBoxesByIds = async (ids: readonly string[]) => {
+      await sleep(25);
+      return origFetchBoxes(ids);
+    };
+    const origFetchTxs = hist.fetchTransactionsByIds.bind(hist);
+    hist.fetchTransactionsByIds = async (ids: readonly string[]) => {
+      await sleep(25);
+      return origFetchTxs(ids);
+    };
+
+    const resolver = new ZcResolver(() => hist, { storage: null });
+    const rec = readZcBox(slowOriginBox) as ZcOrder;
+    await Promise.all([
+      resolver.resolveOrigins([originId], 1_500_010),
+      resolver.resolveOrigins([originId], 1_500_010),
+      resolver.resolveDisclosures([rec], 1_500_010),
+      resolver.resolveDisclosures([rec], 1_500_010)
+    ]);
+    assertEq(hist.boxCalls.length, 1, "concurrent resolveOrigins deduplicated to 1 fetch");
+    assertEq(hist.txIdCalls.length, 1, "concurrent resolveDisclosures deduplicated to 1 fetch");
+
+    // 14b. ZcExplorerClient enforces <= 2 concurrent history pages and retries on 429
+    const origGlobalFetch = globalThis.fetch;
+    let activeHistory = 0;
+    let maxActiveHistory = 0;
+    let retriedOnce = false;
+    let explorerCalls = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/addresses/") && url.includes("/transactions")) {
+        explorerCalls++;
+        activeHistory++;
+        if (activeHistory > maxActiveHistory) maxActiveHistory = activeHistory;
+        await sleep(20);
+        activeHistory--;
+        if (!retriedOnce) {
+          retriedOnce = true;
+          return new Response(
+            JSON.stringify({ error: "busy", status: 429, reason: "At most 2 history pages" }),
+            { status: 429, headers: { "Retry-After": "0.3" } }
+          );
+        }
+        return new Response(JSON.stringify({ items: [], total: 0 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      return origGlobalFetch(input);
+    }) as typeof fetch;
+
+    try {
+      const exClient = new ZcExplorerClient("https://custom-explorer.example.com/v1");
+      await exClient.fetchTransactionsByAddresses(["addr1", "addr2", "addr3"], 1_500_000, 1);
+      assert(maxActiveHistory <= 2, `history concurrency capped at <= 2 (saw ${maxActiveHistory})`);
+      assertEq(explorerCalls, 4, "3 address fetches + 1 retry after initial 429");
+    } finally {
+      globalThis.fetch = origGlobalFetch;
+    }
+
+    // 14c. ZcGraphqlEngine superset fillsCache serves 7d, 10d, and +1 block from 1 scan
+    let histAddrCalls = 0;
+    const origFetch2 = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("mock-ex.example.com/v1/networkState")) {
+        return new Response(
+          JSON.stringify({ height: 1_500_000, lastBlockId: hexId("f01"), network: "mainnet" }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (url.includes("mock-ex.example.com/v1/boxes/unspent/")) {
+        return new Response(JSON.stringify({ items: [], total: 0 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      if (url.includes("mock-ex.example.com/v1/addresses/") && url.includes("/transactions")) {
+        histAddrCalls++;
+        await sleep(15);
+        return new Response(JSON.stringify({ items: [], total: 0 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      return origFetch2(input);
+    }) as typeof fetch;
+
+    try {
+      const exEngine = new ZcGraphqlEngine("https://mock-ex.example.com/v1", "explorer");
+      await exEngine.refresh(true);
+      // Simultaneous 7d + 10d requests share 1 in-flight scan (3 address calls)
+      await Promise.all([
+        exEngine.listFillsRaw("ERG", { fromHeight: 1_500_000 - 5040 }),
+        exEngine.listFillsRaw("ERG", { fromHeight: 1_500_000 - 7200 })
+      ]);
+      assertEq(histAddrCalls, 3, "concurrent 7d + 10d fill requests share 1 scan (3 address queries)");
+      // Follow-up 10d + next-block requests hit superset cache (0 new calls)
+      await exEngine.listFillsRaw("ERG", { fromHeight: 1_500_001 - 7200 });
+      await exEngine.listFillsRaw("ERG", { fromHeight: 1_500_001 - 5040 });
+      assertEq(histAddrCalls, 3, "subsequent 10d and +1 block queries served from superset cache");
+    } finally {
+      globalThis.fetch = origFetch2;
+    }
+  });
+
+  console.log("\nAll 14 SigmaFi V2 Hergmes verification suites passed!");
 }
 
 main().catch((err) => {

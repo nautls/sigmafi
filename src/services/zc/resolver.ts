@@ -202,6 +202,31 @@ function deserializeRoot(raw: unknown): ChainRootInfo | null {
   }
 }
 
+function createAbortError(): Error {
+  const err = new Error("Aborted");
+  err.name = "AbortError";
+  return err;
+}
+
+function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(createAbortError());
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(createAbortError());
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
 /**
  * Batched client-side port of Lithos-Client's ZcResolver.
  * Permanently caches verified token origins, disclosed party scripts, chain roots,
@@ -215,6 +240,8 @@ export class ZcResolver {
   private readonly roots = new Map<string, ChainRootInfo>();
   private readonly tokenMeta = new Map<string, GraphqlTokenInfo>();
   private readonly missing = new Map<string, number>();
+  private readonly inFlightOriginIds = new Map<string, Promise<void>>();
+  private readonly inFlightDisclosureTxs = new Map<string, Promise<void>>();
   private readonly storage: ResolverStorageLike | null;
   private readonly persistDebounceMs: number;
   private network: string;
@@ -258,6 +285,8 @@ export class ZcResolver {
     this.roots.clear();
     this.tokenMeta.clear();
     this.missing.clear();
+    this.inFlightOriginIds.clear();
+    this.inFlightDisclosureTxs.clear();
     this._generation++;
     this.hydrateFromStorage();
   }
@@ -284,6 +313,8 @@ export class ZcResolver {
     this.roots.clear();
     this.tokenMeta.clear();
     this.missing.clear();
+    this.inFlightOriginIds.clear();
+    this.inFlightDisclosureTxs.clear();
     this._generation++;
     if (options?.purgePersisted && this.storage) {
       try {
@@ -464,44 +495,70 @@ export class ZcResolver {
     options?: { cacheMisses?: boolean }
   ): Promise<void> {
     const cacheMisses = options?.cacheMisses ?? true;
+    const waitPromises = new Set<Promise<void>>();
     const needed: string[] = [];
     for (const raw of tokenIds) {
       const id = raw.toLowerCase();
       if (this.origins.has(id) || this.tried(`o:${id}`, height)) continue;
+      const existing = this.inFlightOriginIds.get(id);
+      if (existing) {
+        waitPromises.add(existing);
+        continue;
+      }
       needed.push(id);
     }
     const unique = Array.from(new Set(needed));
-    if (unique.length === 0) return;
 
-    const boxes = await this.gql.fetchBoxesByIds(unique, signal);
-    let added = false;
-    for (const id of unique) {
-      const box = boxes.get(id);
-      const orig = box ? mintedOrigin(box) : null;
-      if (orig) {
-        if (box?.spentPending) {
-          // Mempool spends can be dropped or replaced; keep transient and never persist until confirmed.
-          const prev = this.pendingOrigins.get(id);
-          if (!prev || prev.txId !== orig.txId) {
-            trimMap(this.pendingOrigins);
-            this.pendingOrigins.set(id, orig);
-            this._generation++;
+    let fetchPromise: Promise<void> | null = null;
+    if (unique.length > 0) {
+      const capturedNetwork = this.network;
+      fetchPromise = (async () => {
+        const boxes = await this.gql.fetchBoxesByIds(unique);
+        if (this.network !== capturedNetwork) return;
+        let added = false;
+        for (const id of unique) {
+          const box = boxes.get(id);
+          const orig = box ? mintedOrigin(box) : null;
+          if (orig) {
+            if (box?.spentPending) {
+              // Mempool spends can be dropped or replaced; keep transient and never persist until confirmed.
+              const prev = this.pendingOrigins.get(id);
+              if (!prev || prev.txId !== orig.txId) {
+                trimMap(this.pendingOrigins);
+                this.pendingOrigins.set(id, orig);
+                this._generation++;
+              }
+            } else {
+              this.pendingOrigins.delete(id);
+              trimMap(this.origins);
+              if (!this.origins.has(id)) {
+                this._generation++;
+                added = true;
+              }
+              this.origins.set(id, orig);
+            }
+          } else if (cacheMisses) {
+            this.pendingOrigins.delete(id);
+            this.miss(`o:${id}`, height);
           }
-        } else {
-          this.pendingOrigins.delete(id);
-          trimMap(this.origins);
-          if (!this.origins.has(id)) {
-            this._generation++;
-            added = true;
-          }
-          this.origins.set(id, orig);
         }
-      } else if (cacheMisses) {
-        this.pendingOrigins.delete(id);
-        this.miss(`o:${id}`, height);
-      }
+        if (added) this.schedulePersist();
+      })();
+
+      for (const id of unique) this.inFlightOriginIds.set(id, fetchPromise);
+      void fetchPromise.finally(() => {
+        for (const id of unique) {
+          if (this.inFlightOriginIds.get(id) === fetchPromise) {
+            this.inFlightOriginIds.delete(id);
+          }
+        }
+      });
+      waitPromises.add(fetchPromise);
     }
-    if (added) this.schedulePersist();
+
+    if (waitPromises.size > 0) {
+      await awaitWithAbort(Promise.all(Array.from(waitPromises)), signal);
+    }
   }
 
   async resolveDisclosures(
@@ -509,59 +566,84 @@ export class ZcResolver {
     height: number,
     signal?: AbortSignal
   ): Promise<void> {
+    const waitPromises = new Set<Promise<void>>();
     const pending: ZcRecord[] = [];
     for (const r of records) {
       if (r.namedHash === null) continue;
       if (this.scripts.has(r.namedHash)) continue;
       if (this.tried(`s:${r.boxId}`, height)) continue;
+      const existing = r.box.transactionId
+        ? this.inFlightDisclosureTxs.get(r.box.transactionId)
+        : undefined;
+      if (existing) {
+        waitPromises.add(existing);
+        continue;
+      }
       pending.push(r);
     }
-    if (pending.length === 0) return;
 
     const txIds = new Set<string>();
     for (const r of pending) {
       if (r.box.transactionId) txIds.add(r.box.transactionId);
     }
-    if (txIds.size === 0) return;
 
-    const txMap = await this.gql.fetchTransactionsByIds(Array.from(txIds), signal);
+    if (txIds.size > 0) {
+      const capturedNetwork = this.network;
+      const txList = Array.from(txIds);
+      const fetchPromise = (async () => {
+        const txMap = await this.gql.fetchTransactionsByIds(txList);
+        if (this.network !== capturedNetwork) return;
 
-    const extraBondFillTxIds = new Set<string>();
-    for (const r of pending) {
-      const tx = txMap.get(r.box.transactionId);
-      if (!tx) continue;
-      const carried = extractCarriedScripts(tx);
-      this.rememberScripts(carried);
-      if (r.recordType === "bond" && r.namedHash && !this.scripts.has(r.namedHash)) {
-        const orig = this.knownOrigin(r.asset);
-        if (orig && orig.txId && !txMap.has(orig.txId)) {
-          extraBondFillTxIds.add(orig.txId);
+        const extraBondFillTxIds = new Set<string>();
+        for (const r of pending) {
+          const tx = txMap.get(r.box.transactionId);
+          if (!tx) continue;
+          const carried = extractCarriedScripts(tx);
+          this.rememberScripts(carried);
+          if (r.recordType === "bond" && r.namedHash && !this.scripts.has(r.namedHash)) {
+            const orig = this.knownOrigin(r.asset);
+            if (orig && orig.txId && !txMap.has(orig.txId)) {
+              extraBondFillTxIds.add(orig.txId);
+            }
+          }
         }
-      }
+
+        if (extraBondFillTxIds.size > 0) {
+          const extraTxs = await this.gql.fetchTransactionsByIds(Array.from(extraBondFillTxIds));
+          if (this.network !== capturedNetwork) return;
+          for (const [id, tx] of extraTxs) {
+            txMap.set(id, tx);
+            this.rememberScripts(extractCarriedScripts(tx));
+          }
+        }
+
+        for (const r of pending) {
+          if (r.namedHash === null || this.scripts.has(r.namedHash)) continue;
+          const hadBoxTx = txMap.has(r.box.transactionId);
+          if (!hadBoxTx) continue;
+          if (r.recordType === "bond") {
+            const orig = this.knownOrigin(r.asset);
+            const hadFillTx = orig !== null && txMap.has(orig.txId);
+            if (hadFillTx) this.miss(`s:${r.boxId}`, height);
+          } else {
+            this.miss(`s:${r.boxId}`, height);
+          }
+        }
+      })();
+
+      for (const txId of txList) this.inFlightDisclosureTxs.set(txId, fetchPromise);
+      void fetchPromise.finally(() => {
+        for (const txId of txList) {
+          if (this.inFlightDisclosureTxs.get(txId) === fetchPromise) {
+            this.inFlightDisclosureTxs.delete(txId);
+          }
+        }
+      });
+      waitPromises.add(fetchPromise);
     }
 
-    if (extraBondFillTxIds.size > 0) {
-      const extraTxs = await this.gql.fetchTransactionsByIds(
-        Array.from(extraBondFillTxIds),
-        signal
-      );
-      for (const [id, tx] of extraTxs) {
-        txMap.set(id, tx);
-        this.rememberScripts(extractCarriedScripts(tx));
-      }
-    }
-
-    for (const r of pending) {
-      if (r.namedHash === null || this.scripts.has(r.namedHash)) continue;
-      const hadBoxTx = txMap.has(r.box.transactionId);
-      if (!hadBoxTx) continue;
-      if (r.recordType === "bond") {
-        const orig = this.knownOrigin(r.asset);
-        const hadFillTx = orig !== null && txMap.has(orig.txId);
-        if (hadFillTx) this.miss(`s:${r.boxId}`, height);
-      } else {
-        this.miss(`s:${r.boxId}`, height);
-      }
+    if (waitPromises.size > 0) {
+      await awaitWithAbort(Promise.all(Array.from(waitPromises)), signal);
     }
   }
 
