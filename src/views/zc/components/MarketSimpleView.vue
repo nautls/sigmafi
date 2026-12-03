@@ -4,7 +4,6 @@ import {
   ArrowUpRightIcon,
   ChevronRightIcon,
   GridIcon,
-  InfoIcon,
   SearchIcon,
   ShieldIcon
 } from "@zhuowenli/vue-feather-icons";
@@ -21,7 +20,6 @@ import ZcInteractiveChart, {
   ChartReadout
 } from "./ZcInteractiveChart.vue";
 import ZcOrderMark from "./ZcOrderMark.vue";
-import MarketCoin from "@/components/MarketCoin.vue";
 import { zcApi } from "@/services/zcApi";
 import {
   ZcAskSummary,
@@ -62,24 +60,21 @@ const TERMS = [7, 30, 60, 90, 180, 365] as const;
 
 const HEAD_COPY: Record<
   SimpleSidebarSide,
-  { line1: string; line2: string; caption: string; eyebrow: string }
+  { line1: string; line2: string; caption: string }
 > = {
   lend: {
-    eyebrow: "Fixed-term capital · your terms",
     line1: "Put capital",
     line2: "to work.",
     caption:
       "Enter what you want to lend. See the APR the book pays now, then lend in one step or leave an offer that waits for your rate."
   },
   borrow: {
-    eyebrow: "Fixed-term credit · transparent cost",
     line1: "See what",
     line2: "you repay.",
     caption:
       "Enter what you need. The best bid sets your APR; pick a maturity and a cover level and see the repayment before you lock collateral."
   },
   sell: {
-    eyebrow: "Secondary liquidity · zero-coupon bonds",
     line1: "Sell your",
     line2: "ZC bonds.",
     caption:
@@ -99,9 +94,6 @@ const EMPTY_CURVES: ZcCurves = {
   },
   searched: { bids: 0, bidTotal: 0, asks: 0, askTotal: 0 }
 };
-
-const RATE_HELP =
-  "Simple APR = (repayment / price − 1) × (1 year / time left), before transaction and batcher fees.";
 
 const props = withDefaults(
   defineProps<{
@@ -552,7 +544,7 @@ function onCardPointerMove(e: MouseEvent) {
 <template>
   <div class="simple-shell mx-auto flex w-full max-w-[1380px] flex-1 flex-col gap-6 pb-10">
     <!-- ================================================================
-         UTILITY MODE RIBBON — View Switcher + Basis + View All Offers
+         UTILITY MODE RIBBON — View Switcher
          ================================================================ -->
     <div
       class="simple-ribbon flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[color:var(--sf-line)] bg-[color:var(--sf-card-glass)] px-3.5 py-2 backdrop-blur-md sm:px-4"
@@ -582,32 +574,6 @@ function onCardPointerMove(e: MouseEvent) {
           Lend, borrow or sell in a few fields. Switch to All Offers to browse every listing.
         </span>
       </div>
-
-      <div class="flex items-center gap-3">
-        <span
-          class="sf-mono hidden items-center gap-1.5 text-[11px] text-[color:var(--sf-muted)] sm:inline-flex"
-          :title="RATE_HELP"
-        >
-          <info-icon class="h-3.5 w-3.5 text-[color:var(--sf-dim)]" />
-          <span>Simple APR · before fees</span>
-        </span>
-
-        <button
-          type="button"
-          class="view-all-btn group inline-flex h-8 items-center gap-1.5 rounded-full px-3.5 text-[12px] font-semibold"
-          @click="emit('view-all', side === 'lend' ? 'borrows' : 'offers')"
-        >
-          <grid-icon class="h-3.5 w-3.5" />
-          <span>View all offers</span>
-          <span
-            v-if="connected && totalListingsCount > 0"
-            class="sf-mono rounded-full bg-[color:var(--sf-cobalt-soft)] px-1.5 py-[1px] text-[10px] font-bold text-[color:var(--sf-cobalt)]"
-          >
-            {{ totalListingsCount }}
-          </span>
-          <arrow-right-icon class="h-3.5 w-3.5 transition-transform duration-200 group-hover:translate-x-0.5" />
-        </button>
-      </div>
     </div>
 
     <!-- ================================================================
@@ -636,26 +602,7 @@ function onCardPointerMove(e: MouseEvent) {
             <circle cx="245" cy="24" r="180" stroke="currentColor" stroke-width="1" />
           </svg>
 
-          <div class="relative z-10 flex flex-col gap-4">
-            <div class="flex flex-wrap items-center justify-between gap-3">
-              <span
-                class="intro-eyebrow sf-mono inline-flex items-center gap-2 rounded-full border px-3 py-1 text-[10.5px] font-semibold uppercase tracking-[0.12em]"
-                :data-tone="activeTone"
-              >
-                <span class="intro-eyebrow-dot h-1.5 w-1.5 rounded-full" />
-                <span>{{ headCopy.eyebrow }}</span>
-              </span>
-
-              <div
-                class="inline-flex items-center gap-2 rounded-full border border-[color:var(--sf-line-strong)] bg-[color:var(--sf-card-glass)] px-2.5 py-1 backdrop-blur-sm"
-              >
-                <market-coin :market="market" :size="18" bare />
-                <span class="sf-mono text-[11px] font-semibold text-[color:var(--sf-ink)]">
-                  {{ market }} Market
-                </span>
-              </div>
-            </div>
-
+          <div class="relative z-10 flex flex-col gap-5">
             <div class="max-w-[560px]">
               <h1 class="sf-serif simple-headline text-[color:var(--sf-ink)]">
                 <span class="block">{{ headCopy.line1 }}</span>
@@ -664,6 +611,24 @@ function onCardPointerMove(e: MouseEvent) {
               <p class="mt-3.5 max-w-[50ch] text-[14px] leading-[1.72] text-[color:var(--sf-ink-2)]">
                 {{ headCopy.caption }}
               </p>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                class="view-all-btn group inline-flex h-[42px] items-center gap-2 rounded-full px-5 text-[13.5px] font-semibold"
+                @click="emit('view-all', side === 'lend' ? 'borrows' : 'offers')"
+              >
+                <grid-icon class="h-4 w-4 text-[color:var(--sf-cobalt)]" />
+                <span>View all offers</span>
+                <span
+                  v-if="connected && totalListingsCount > 0"
+                  class="sf-mono rounded-full bg-[color:var(--sf-cobalt-soft)] px-2 py-[1px] text-[11px] font-bold text-[color:var(--sf-cobalt)]"
+                >
+                  {{ totalListingsCount }}
+                </span>
+                <arrow-right-icon class="h-4 w-4 transition-transform duration-200 group-hover:translate-x-0.5" />
+              </button>
             </div>
           </div>
         </section>
@@ -1235,39 +1200,6 @@ function onCardPointerMove(e: MouseEvent) {
 .intro-arcs {
   color: var(--sf-contour-color);
   opacity: var(--sf-contour-arc-opacity);
-}
-
-.intro-eyebrow {
-  background: var(--sf-bid-soft);
-  border-color: var(--sf-line-bid);
-  color: var(--sf-bid);
-}
-
-.intro-eyebrow .intro-eyebrow-dot {
-  background: var(--sf-bid);
-  box-shadow: 0 0 8px var(--sf-bid-glow);
-}
-
-.intro-eyebrow[data-tone="ask"] {
-  background: var(--sf-ask-soft);
-  border-color: var(--sf-line-ask);
-  color: var(--sf-ask);
-}
-
-.intro-eyebrow[data-tone="ask"] .intro-eyebrow-dot {
-  background: var(--sf-ask);
-  box-shadow: 0 0 8px var(--sf-ask-glow);
-}
-
-.intro-eyebrow[data-tone="cobalt"] {
-  background: var(--sf-cobalt-soft);
-  border-color: var(--sf-line-cobalt);
-  color: var(--sf-cobalt);
-}
-
-.intro-eyebrow[data-tone="cobalt"] .intro-eyebrow-dot {
-  background: var(--sf-cobalt);
-  box-shadow: 0 0 8px var(--sf-cobalt-glow);
 }
 
 .simple-headline {
