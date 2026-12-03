@@ -928,6 +928,7 @@ const navItems = [
       <zc-kya-modal
         v-if="kyaOpen"
         :can-dismiss="ui.isKYAAccepted.value"
+        :section="route.name === 'zc-lithos' ? 'lithos' : 'sigmafi'"
         @close="kyaOpen = false"
       />
     </transition>

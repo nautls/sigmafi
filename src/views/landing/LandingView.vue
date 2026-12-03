@@ -1,15 +1,16 @@
 <script setup lang="ts">
+import { Network } from "@fleet-sdk/common";
 import { ArrowRightIcon, ArrowUpRightIcon, HeartIcon } from "@zhuowenli/vue-feather-icons";
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import MarketCoin from "@/components/MarketCoin.vue";
 import SigmaFiMark from "@/components/SigmaFiMark.vue";
 import SupportDevModal from "@/components/SupportDevModal.vue";
 import ZcKyaModal from "@/components/ZcKyaModal.vue";
-import { ERG_TOKEN_ID } from "@/constants";
 import { vReveal } from "@/directives/vReveal";
+import { fetchLithosLiquidityUsd } from "@/services/lithos/liquidity";
 import { useChainStore, useZcStore } from "@/stories";
 import { ZcMarket } from "@/types/zc";
-import { formatBigNumber } from "@/utils";
+import { formatBigNumber, getNetworkType } from "@/utils";
 import { formatApr, formatCompact } from "@/utils/zcMath";
 import DiscountSurface from "@/views/landing/DiscountSurface.vue";
 import HeroSigmaBackdrop from "@/views/landing/HeroSigmaBackdrop.vue";
@@ -24,9 +25,27 @@ const zc = useZcStore();
 const chain = useChainStore();
 const supportOpen = ref(false);
 const kyaOpen = ref(false);
+const lithosLiquidityUsd = ref<number | null>(null);
+const liquidityRead = new AbortController();
+let liquidityTimer: number | undefined;
 
-onMounted(() => zc.start());
-onBeforeUnmount(() => zc.stop());
+async function refreshLithosLiquidity() {
+  const usd = await fetchLithosLiquidityUsd(liquidityRead.signal);
+  if (!liquidityRead.signal.aborted) lithosLiquidityUsd.value = usd;
+}
+
+onMounted(() => {
+  zc.start();
+  if (getNetworkType() !== Network.Mainnet) return;
+  void refreshLithosLiquidity();
+  liquidityTimer = window.setInterval(() => void refreshLithosLiquidity(), 60_000);
+});
+
+onBeforeUnmount(() => {
+  zc.stop();
+  liquidityRead.abort();
+  window.clearInterval(liquidityTimer);
+});
 
 function onCardPointerMove(e: MouseEvent) {
   const el = e.currentTarget as HTMLElement;
@@ -48,16 +67,9 @@ const openLiquidityDisplay = computed(() => {
   return `$${formatCompact(zc.totalLiquidityUsd)}`;
 });
 
-const ergPriceDisplay = computed(() => {
-  if (zc.connected && !zc.oracle.missing && zc.oracle.price > 0) {
-    return `$${zc.oracle.price.toFixed(3)}`;
-  }
-  const fallback = chain.priceRates[ERG_TOKEN_ID]?.fiat;
-  if (fallback && fallback > 0) {
-    return `$${fallback.toFixed(3)}`;
-  }
-  return "—";
-});
+const lithosLiquidityDisplay = computed(() =>
+  lithosLiquidityUsd.value === null ? "—" : `$${formatCompact(lithosLiquidityUsd.value)}`
+);
 
 const marketCards = computed(() =>
   (["ERG", "SigUSD"] as ZcMarket[]).map((m) => {
@@ -201,9 +213,9 @@ function openKya() {
               @mousemove="onCardPointerMove"
             >
               <span class="stat-accent-bar bg-[color:var(--sf-ask)]" />
-              <div class="stat-label">ERG / USD</div>
+              <div class="stat-label">Lithos Liquidity</div>
               <div class="sf-serif stat-figure text-[color:var(--sf-ink)]">
-                {{ ergPriceDisplay }}
+                {{ lithosLiquidityDisplay }}
               </div>
             </div>
           </div>

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { useUIStore } from "@/stories";
+import { explorerHomeUrl } from "@/utils/explorerUtils";
 
 const store = useUIStore();
 const emit = defineEmits(["close"]);
@@ -29,7 +30,7 @@ function accept() {
           <li>
             - Every transaction can be viewed via
             <a
-              href="https://explorer.ergoplatform.com"
+              :href="explorerHomeUrl()"
               target="_blank"
               class="link link-hover link-primary"
               >explorer</a

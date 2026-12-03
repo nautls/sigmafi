@@ -29,9 +29,8 @@ import {
 } from "@/services/lithos";
 import { createLithosExecDeps, executeLithosJoin, formatLithosError } from "@/services/lithosTx";
 import { indexWalletAddresses, normalizeWalletUtxo } from "@/services/zc/tx/funding";
-import { explorerTxUrl } from "@/services/zcTx";
 import { useLithosStore, useWalletStore } from "@/stories";
-import { getNetworkType, shortenString, showToast } from "@/utils";
+import { explorerTxUrl, getNetworkType, shortenString, showToast } from "@/utils";
 import { formatNumber } from "@/utils/zcMath";
 
 const props = defineProps<{
@@ -393,7 +392,7 @@ onBeforeUnmount(() => document.removeEventListener("keydown", onKey));
             >
               <span>Pos #{{ item.position }} · {{ shortenString(item.address, 12) }}</span>
               <a
-                :href="explorerTxUrl(item.txId)"
+                :href="explorerTxUrl(item.txId, 'lithos')"
                 target="_blank"
                 rel="noopener noreferrer"
                 class="inline-flex items-center gap-1 font-semibold text-[color:var(--sf-cobalt)] hover:underline"

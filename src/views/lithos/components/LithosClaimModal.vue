@@ -23,9 +23,8 @@ import {
 } from "@/services/lithos";
 import { createLithosExecDeps, executeLithosClaim, formatLithosError } from "@/services/lithosTx";
 import { indexWalletAddresses, normalizeWalletUtxo } from "@/services/zc/tx/funding";
-import { explorerTxUrl } from "@/services/zcTx";
 import { useLithosStore, useWalletStore } from "@/stories";
-import { getNetworkType, shortenString, showToast } from "@/utils";
+import { explorerTxUrl, getNetworkType, shortenString, showToast } from "@/utils";
 import { formatNumber } from "@/utils/zcMath";
 
 const props = defineProps<{
@@ -189,7 +188,7 @@ onBeforeUnmount(() => document.removeEventListener("keydown", onKey));
             <span class="sf-display text-[15px] font-bold">Coinbase Claim Submitted</span>
           </div>
           <a
-            :href="explorerTxUrl(submittedTxId)"
+            :href="explorerTxUrl(submittedTxId, 'lithos')"
             target="_blank"
             rel="noopener noreferrer"
             class="sf-mono inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-[color:var(--sf-cobalt)] hover:underline"

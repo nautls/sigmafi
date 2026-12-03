@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { EXPLORER_URL } from "@/constants";
+import { explorerTxUrl } from "@/utils/explorerUtils";
 
 defineProps({ txId: { type: String, required: true } });
 </script>
@@ -10,7 +10,7 @@ defineProps({ txId: { type: String, required: true } });
       Transaction submitted!
       <a
         class="btn btn-ghost hover:bg-opacity-50"
-        :href="`${EXPLORER_URL}en/transactions/${txId}`"
+        :href="explorerTxUrl(txId)"
         target="_blank"
         >View on Explorer</a
       >
