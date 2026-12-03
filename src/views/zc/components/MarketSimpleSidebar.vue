@@ -26,12 +26,15 @@ import {
   ZcCurves,
   ZcDurationUnit,
   ZcMarket,
+  ZcOfferSummary,
   ZcOrderbook,
   ZcPortfolioPosition,
   ZcSimulateResponse
 } from "@/types/zc";
 import { shortenString } from "@/utils";
 import {
+  bestBorrowClearingQuote,
+  BorrowClearingQuote,
   collateralFor,
   coverage,
   dateAtHeight,
@@ -66,6 +69,7 @@ export type SimpleSidebarSide = "lend" | "borrow" | "sell";
 export interface SimpleSidebarPrefill {
   seq: number;
   side: SimpleSidebarSide;
+  amount?: string;
   days?: number;
   cover?: number;
   aprPct?: number | null;
@@ -83,23 +87,58 @@ const props = withDefaults(
     refreshSeq: number;
     unit: ZcDurationUnit;
     prefill?: SimpleSidebarPrefill | null;
+    side?: SimpleSidebarSide;
+    tenor?: number;
+    cover?: number;
+    variant?: "sidebar" | "simple";
   }>(),
   {
-    prefill: null
+    prefill: null,
+    side: undefined,
+    tenor: undefined,
+    cover: undefined,
+    variant: "sidebar"
   }
 );
 
 const emit = defineEmits<{
   (e: "preview", payload: ExecutionPreviewPayload): void;
+  (e: "update:side", value: SimpleSidebarSide): void;
+  (e: "update:tenor", value: number): void;
+  (e: "update:cover", value: number): void;
+  (e: "sell-maturity-change", blocks: number | null): void;
 }>();
 
 const zc = useZcStore();
 const wallet = useWalletStore();
 
-const side = ref<SimpleSidebarSide>("lend");
+const side = ref<SimpleSidebarSide>(props.side ?? "lend");
 const amountText = ref<string>("");
-const tenor = ref<number>(90);
-const cover = ref<number>(DEFAULT_COVER);
+const tenor = ref<number>(props.tenor ?? 90);
+const cover = ref<number>(props.cover ?? DEFAULT_COVER);
+
+watch(
+  () => props.side,
+  (val) => {
+    if (val && val !== side.value) side.value = val;
+  }
+);
+watch(
+  () => props.tenor,
+  (val) => {
+    if (val != null && val !== tenor.value) tenor.value = val;
+  }
+);
+watch(
+  () => props.cover,
+  (val) => {
+    if (val != null && val !== cover.value) cover.value = val;
+  }
+);
+
+watch(side, (val) => emit("update:side", val));
+watch(tenor, (val) => emit("update:tenor", val));
+watch(cover, (val) => emit("update:cover", val));
 const aprIn = ref<number | null>(null);
 const sellAprIn = ref<number | null>(null);
 const selectedPosId = ref<string>("");
@@ -128,6 +167,12 @@ watch(
     const pf = props.prefill;
     if (!pf) return;
     side.value = pf.side;
+    if (pf.amount !== undefined && pf.amount !== "") {
+      const cleaned = pf.amount.replace(/[^0-9.]/g, "");
+      if (cleaned && Number.isFinite(Number(cleaned))) {
+        amountText.value = cleaned;
+      }
+    }
     if (pf.days && pf.days >= 1) {
       tenor.value = TERMS.reduce((a, b) =>
         Math.abs(b - pf.days!) < Math.abs(a - pf.days!) ? b : a
@@ -190,11 +235,13 @@ const walletReady = computed(() => wallet.connected || zc.demoMode);
 const walletFor = (m: ZcMarket) => (m === "ERG" ? walletErg.value : walletSigUsd.value);
 const marketBalance = computed(() => walletFor(props.market));
 
-// Live market curve, book & asks scoped to the sidebar's cover & tenor (matches Simple.js)
+// Live market curve, book, asks & offers scoped to the sidebar's cover & tenor (matches Simple.js)
 const sideCurves = ref<ZcCurves | null>(null);
 const sideBook = ref<ZcOrderbook | null>(null);
 const sideAsks = ref<ZcAskSummary[]>([]);
+const sideOffers = ref<ZcOfferSummary[]>([]);
 const lendSim = ref<ZcSimulateResponse | null>(null);
+const borrowSim = ref<ZcSimulateResponse | null>(null);
 const simLoading = ref(false);
 
 let ctxAc: AbortController | null = null;
@@ -205,6 +252,7 @@ async function fetchSidebarMarket() {
     sideCurves.value = null;
     sideBook.value = null;
     sideAsks.value = [];
+    sideOffers.value = [];
     return;
   }
 
@@ -215,7 +263,7 @@ async function fetchSidebarMarket() {
   const matchable = !props.oracleRefreshing;
 
   try {
-    const [curvesRes, bookRes, asksRes] = await Promise.all([
+    const [curvesRes, bookRes, asksRes, offersRes] = await Promise.all([
       zcApi.getCurves(m, { coverage: covBps, kind: "all", matchable, grid: false }, ac.signal),
       zcApi.getOrderbook(
         m,
@@ -238,12 +286,28 @@ async function fetchSidebarMarket() {
             },
             ac.signal
           )
+        : Promise.resolve([]),
+      side.value === "borrow"
+        ? zcApi.listOffers(
+            m,
+            {
+              coverage: covBps,
+              kind: "all",
+              matchable,
+              from: Math.max(DAY_BLOCKS, D.value),
+              to: Math.max(DAY_BLOCKS, D.value),
+              sort: "apr",
+              limit: 30
+            },
+            ac.signal
+          )
         : Promise.resolve([])
     ]);
     if (ac.signal.aborted) return;
     sideCurves.value = curvesRes;
     sideBook.value = bookRes;
     sideAsks.value = asksRes;
+    sideOffers.value = offersRes;
   } catch {
     // keep prior snapshot on transient error
   }
@@ -325,7 +389,9 @@ watch(
 onBeforeUnmount(() => {
   ctxAc?.abort();
   simAc?.abort();
+  borrowSimAc?.abort();
   if (simTimer !== null) window.clearTimeout(simTimer);
+  if (borrowSimTimer !== null) window.clearTimeout(borrowSimTimer);
   if (pulseTimer !== null) window.clearTimeout(pulseTimer);
 });
 
@@ -410,17 +476,34 @@ const offerBody = computed(() => {
 const borrowBidBps = computed(() =>
   activeCurves.value ? lineAt(activeCurves.value.bidLine, D.value) : null
 );
-const autoBorrowBps = computed(() =>
-  borrowBidBps.value == null ? null : Math.ceil(borrowBidBps.value) + 1
-);
+const borrowClearing = computed<BorrowClearingQuote | null>(() => {
+  if (side.value !== "borrow" || !amount.value || !(props.height > 0)) return null;
+  return bestBorrowClearingQuote(sideOffers.value, {
+    market: props.market,
+    principal: amount.value,
+    maturity: maturity.value,
+    height: props.height,
+    cover: cover.value,
+    oracleRefreshing: props.oracleRefreshing,
+    preferredOfferId: matchedOfferId.value
+  });
+});
+const autoBorrowBps = computed(() => {
+  if (borrowClearing.value) return borrowClearing.value.clearingBps;
+  return borrowBidBps.value == null ? null : Math.ceil(borrowBidBps.value) + 1;
+});
 const targetBorrowBps = computed(() =>
   aprIn.value != null ? Math.round(aprIn.value * 100) : autoBorrowBps.value
 );
-const borrowRepayment = computed(() =>
-  amount.value && targetBorrowBps.value != null
-    ? repaymentFor(amount.value, targetBorrowBps.value, D.value, props.market)
-    : null
-);
+const borrowRepayment = computed(() => {
+  if (!amount.value || targetBorrowBps.value == null) return null;
+  const rep = repaymentFor(amount.value, targetBorrowBps.value, D.value, props.market);
+  // In auto mode, guarantee repayment never rounds below the exact fee-inclusive offer clearing amount.
+  if (aprIn.value == null && borrowClearing.value) {
+    return Math.max(rep, borrowClearing.value.clearingRepayment);
+  }
+  return rep;
+});
 const borrowEffBps = computed(() =>
   borrowRepayment.value && amount.value
     ? yieldForPrice(borrowRepayment.value, amount.value, D.value)
@@ -452,12 +535,20 @@ const borrowLiq = computed(() =>
     : null
 );
 
-const borrowFillsNow = computed(
-  () =>
+const borrowFillsNow = computed(() => {
+  if (borrowSim.value) return borrowSim.value.outcome === "full";
+  if (borrowClearing.value && borrowRepayment.value != null) {
+    return borrowRepayment.value >= borrowClearing.value.clearingRepayment;
+  }
+  if (amount.value != null && sideOffers.value.length > 0 && !borrowClearing.value) {
+    return false;
+  }
+  return (
     borrowBidBps.value != null &&
     borrowEffBps.value != null &&
     borrowEffBps.value >= borrowBidBps.value
-);
+  );
+});
 
 const collFree = computed(() =>
   Math.max(0, walletFor(collAsset.value) - (collAsset.value === "ERG" ? 0.05 : 0))
@@ -497,6 +588,47 @@ const orderBody = computed(() => {
   });
 });
 
+// Debounced live matcher verification for Borrow orders (accounts for ERG batcherFee, minPrice, slack, etc.)
+let borrowSimTimer: number | null = null;
+let borrowSimAc: AbortController | null = null;
+let borrowSimSeq = 0;
+
+watch(
+  [
+    () => props.connected,
+    () => props.revision,
+    () => props.refreshSeq,
+    side,
+    orderBody
+  ],
+  () => {
+    if (borrowSimTimer !== null) window.clearTimeout(borrowSimTimer);
+    if (borrowSimAc) borrowSimAc.abort();
+
+    const body = orderBody.value;
+    if (!props.connected || side.value !== "borrow" || !body) {
+      borrowSim.value = null;
+      return;
+    }
+
+    const mySeq = ++borrowSimSeq;
+    borrowSim.value = null;
+    borrowSimTimer = window.setTimeout(async () => {
+      const ac = new AbortController();
+      borrowSimAc = ac;
+      try {
+        const res = await zcApi.simulate({ type: "order", ...body }, ac.signal);
+        if (mySeq === borrowSimSeq && !ac.signal.aborted) {
+          borrowSim.value = res;
+        }
+      } catch {
+        // fail-soft to analytical clearing check
+      }
+    }, 150);
+  },
+  { immediate: true }
+);
+
 // ── SELL CALCULATIONS ────────────────────────────────────────────────────────
 const heldPositions = computed<ZcPortfolioPosition[]>(() =>
   zc.portfolio.positions.filter(
@@ -534,6 +666,13 @@ const posFace = computed(() =>
 );
 const posRemBlocks = computed(() =>
   activePos.value ? Math.max(1, activePos.value.bond.maturity - props.height) : null
+);
+watch(
+  posRemBlocks,
+  (val) => {
+    emit("sell-maturity-change", val);
+  },
+  { immediate: true }
 );
 const posBestBidBps = computed(() =>
   activePos.value && posRemBlocks.value != null && activeCurves.value
@@ -642,9 +781,22 @@ const dockTone = computed(() =>
   side.value === "lend" ? "bid" : side.value === "borrow" ? "ask" : "cobalt"
 );
 
+const borrowSliderMax = computed(() => {
+  const peakPct =
+    Math.max(
+      targetBorrowBps.value ?? 0,
+      borrowClearing.value?.clearingBps ?? 0,
+      borrowBidBps.value ?? 0
+    ) / 100;
+  return peakPct > 28 ? Math.ceil((peakPct + 10) / 10) * 10 : 30;
+});
+
+const borrowInputMax = computed(() => Math.max(200, borrowSliderMax.value + 50));
+
 const borrowSliderPct = computed(() => {
-  const v = Math.min(30, Math.max(0, (targetBorrowBps.value ?? 0) / 100));
-  return `${(v / 30) * 100}%`;
+  const max = borrowSliderMax.value;
+  const v = Math.min(max, Math.max(0, (targetBorrowBps.value ?? 0) / 100));
+  return `${(v / max) * 100}%`;
 });
 
 const sellSliderPct = computed(() => {
@@ -674,7 +826,7 @@ function handleBorrowAprInput(e: Event) {
     return;
   }
   const n = Number(raw);
-  if (Number.isFinite(n) && n >= 0 && n <= 200) aprIn.value = n;
+  if (Number.isFinite(n) && n >= 0 && n <= borrowInputMax.value) aprIn.value = n;
 }
 
 function handleSellAprInput(e: Event) {
@@ -793,6 +945,14 @@ function openBorrowPreview() {
         label: "Gross interest",
         value: formatMarketAmount(borrowRepayment.value - amount.value, m)
       },
+      ...(borrowClearing.value && borrowClearing.value.feeImpactBps >= 5
+        ? [
+            {
+              label: "Lender batcher fee",
+              value: `${formatNumber(borrowClearing.value.batcherFee, 3, 0)} ERG (adds +${formatApr(borrowClearing.value.feeImpactBps)} on this size)`
+            }
+          ]
+        : []),
       {
         label: "Collateral locked",
         value: `${formatMarketAmount(collAmount.value, collAsset.value)} (${cover.value + 10}%)`
@@ -883,8 +1043,11 @@ const fullStudioRoute = computed(() => {
     </div>
 
     <!-- Header + 3-Way Intent Switcher (Lend / Borrow / Sell) -->
-    <div class="sf-panel-head relative z-10 rounded-t-[23px] rounded-tr-[7px] px-4 pt-4 pb-3.5">
-      <div class="flex items-center justify-between gap-2">
+    <div
+      class="sf-panel-head relative z-10 rounded-t-[23px] rounded-tr-[7px]"
+      :class="variant === 'simple' ? 'px-5 pt-4 pb-3.5' : 'px-4 pt-4 pb-3.5'"
+    >
+      <div v-if="variant !== 'simple'" class="flex items-center justify-between gap-2">
         <div class="flex items-center gap-2">
           <market-coin :market="market" :size="22" bare />
           <div>
@@ -905,7 +1068,8 @@ const fullStudioRoute = computed(() => {
 
       <!-- 3-Way Intent Segmented Control -->
       <div
-        class="sf-seg mt-3.5 grid w-full grid-cols-3 text-[12px]"
+        class="sf-seg grid w-full grid-cols-3 text-[12.5px]"
+        :class="variant === 'simple' ? '' : 'mt-3.5'"
         role="tablist"
         aria-label="What you want to do"
       >
@@ -913,8 +1077,8 @@ const fullStudioRoute = computed(() => {
           type="button"
           role="tab"
           :aria-selected="side === 'lend'"
-          class="sf-seg-btn py-1.5"
-          :class="side === 'lend' ? 'is-active tone-bid' : ''"
+          class="sf-seg-btn"
+          :class="[variant === 'simple' ? 'py-2' : 'py-1.5', side === 'lend' ? 'is-active tone-bid' : '']"
           @click="side = 'lend'"
         >
           Lend
@@ -923,8 +1087,8 @@ const fullStudioRoute = computed(() => {
           type="button"
           role="tab"
           :aria-selected="side === 'borrow'"
-          class="sf-seg-btn py-1.5"
-          :class="side === 'borrow' ? 'is-active tone-ask' : ''"
+          class="sf-seg-btn"
+          :class="[variant === 'simple' ? 'py-2' : 'py-1.5', side === 'borrow' ? 'is-active tone-ask' : '']"
           @click="side = 'borrow'"
         >
           Borrow
@@ -933,8 +1097,8 @@ const fullStudioRoute = computed(() => {
           type="button"
           role="tab"
           :aria-selected="side === 'sell'"
-          class="sf-seg-btn py-1.5"
-          :class="side === 'sell' ? 'is-active tone-cobalt' : ''"
+          class="sf-seg-btn"
+          :class="[variant === 'simple' ? 'py-2' : 'py-1.5', side === 'sell' ? 'is-active tone-cobalt' : '']"
           @click="side = 'sell'"
         >
           Sell
@@ -961,7 +1125,10 @@ const fullStudioRoute = computed(() => {
     </div>
 
     <!-- Main Form Body -->
-    <div class="relative z-10 space-y-3.5 px-4 py-4">
+    <div
+      class="relative z-10 space-y-3.5"
+      :class="variant === 'simple' ? 'px-5 py-[18px]' : 'px-4 py-4'"
+    >
       <!-- LEND & BORROW INPUTS -->
       <template v-if="side !== 'sell'">
         <div>
@@ -993,7 +1160,8 @@ const fullStudioRoute = computed(() => {
           </div>
 
           <div
-            class="sf-input-well flex items-center gap-2 rounded-2xl px-3.5 py-2.5"
+            class="sf-input-well flex items-center gap-2 rounded-2xl"
+            :class="variant === 'simple' ? 'px-4 py-3' : 'px-3.5 py-2.5'"
             :data-tone="dockTone"
           >
             <input
@@ -1003,13 +1171,14 @@ const fullStudioRoute = computed(() => {
               autocomplete="off"
               placeholder="0"
               :aria-label="side === 'lend' ? 'Amount to lend' : 'Amount to borrow'"
-              class="sf-mono w-full min-w-0 bg-transparent text-[22px] font-semibold tracking-tight text-[color:var(--sf-ink)] placeholder-[color:var(--sf-dim)] outline-none"
+              class="sf-mono w-full min-w-0 bg-transparent font-semibold tracking-tight text-[color:var(--sf-ink)] placeholder-[color:var(--sf-dim)] outline-none"
+              :class="variant === 'simple' ? 'text-[34px] leading-none tracking-[-0.04em]' : 'text-[22px]'"
               @input="handleAmountInput"
             />
             <span
-              class="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[color:var(--sf-line)] bg-[color:var(--sf-card)] px-2 py-1 text-[12px] font-semibold text-[color:var(--sf-ink)]"
+              class="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[color:var(--sf-line-strong)] bg-[color:var(--sf-card)] px-2.5 py-1.5 text-[12.5px] font-semibold text-[color:var(--sf-ink)] shadow-sm"
             >
-              <market-coin :market="market" :size="16" bare />
+              <market-coin :market="market" :size="17" bare />
               <span>{{ market }}</span>
             </span>
           </div>
@@ -1157,9 +1326,11 @@ const fullStudioRoute = computed(() => {
       <!-- LIVE OUTPUT READOUT STAGE -->
       <div
         v-if="side !== 'sell' || activePos"
-        class="relative overflow-hidden rounded-2xl border border-[color:var(--sf-line)] bg-[color:var(--sf-well-inset)] p-3.5"
+        class="sidebar-out relative overflow-hidden rounded-2xl border p-3.5"
+        :data-tone="dockTone"
         aria-live="polite"
       >
+        <div class="sidebar-out-glow" aria-hidden="true" />
         <!-- LEND READOUT -->
         <template v-if="side === 'lend'">
           <div class="flex items-center justify-between gap-2">
@@ -1295,7 +1466,7 @@ const fullStudioRoute = computed(() => {
                     type="number"
                     step="0.05"
                     min="0"
-                    max="200"
+                    :max="borrowInputMax"
                     :value="targetBorrowBps != null ? (targetBorrowBps / 100).toFixed(2) : ''"
                     placeholder="0.00"
                     class="sf-mono w-full min-w-0 bg-transparent text-right text-[12px] font-semibold text-[color:var(--sf-ink)] outline-none"
@@ -1309,9 +1480,9 @@ const fullStudioRoute = computed(() => {
             <input
               type="range"
               min="0"
-              max="30"
+              :max="borrowSliderMax"
               step="0.05"
-              :value="Math.min(30, (targetBorrowBps ?? 0) / 100)"
+              :value="Math.min(borrowSliderMax, (targetBorrowBps ?? 0) / 100)"
               aria-label="Adjust borrow APR"
               class="sf-range sidebar-range"
               :style="{ '--range-fill': borrowSliderPct, '--range-color': 'var(--sf-ask)' }"
@@ -1321,11 +1492,20 @@ const fullStudioRoute = computed(() => {
             <div class="sf-mono text-[10.5px]">
               <span :class="borrowFillsNow ? 'text-[color:var(--sf-bid)]' : 'text-[color:var(--sf-ask)]'">
                 <template v-if="borrowEffBps == null" />
+                <template v-else-if="borrowFillsNow && borrowClearing && borrowClearing.feeImpactBps >= 5">
+                  Clears best bid ({{ formatApr(borrowClearing.curveBps) }} + {{ formatNumber(borrowClearing.batcherFee, 3, 0) }} ERG fee) · fills next batch
+                </template>
                 <template v-else-if="borrowFillsNow">
-                  ≥ best bid {{ formatApr(borrowBidBps) }} · fills next batch
+                  ≥ best bid {{ formatApr(borrowClearing?.curveBps ?? borrowBidBps) }} · fills next batch
                 </template>
                 <template v-else-if="borrowBidBps == null">
                   No bid at this maturity yet · rests on market
+                </template>
+                <template v-else-if="borrowClearing != null">
+                  Under clearing rate {{ formatApr(borrowClearing.clearingBps) }}{{ borrowClearing.feeImpactBps >= 5 ? ` (incl. ${formatNumber(borrowClearing.batcherFee, 3, 0)} ERG fee)` : "" }} · rests
+                </template>
+                <template v-else-if="amount != null">
+                  No single offer covers {{ formatMarketAmount(amount, market) }} here · rests
                 </template>
                 <template v-else>
                   Under best bid {{ formatApr(borrowBidBps) }} · rests
@@ -1590,6 +1770,86 @@ const fullStudioRoute = computed(() => {
     rgba(var(--sf-ask-rgb), 0.24),
     transparent 74%
   );
+}
+
+.sidebar-out {
+  isolation: isolate;
+  background: var(--sf-well-inset);
+  border-color: var(--sf-line-strong);
+  box-shadow: var(--sf-well-shadow);
+  transition:
+    border-color 0.28s var(--sf-ease),
+    background-color 0.28s var(--sf-ease);
+}
+
+.sidebar-out[data-tone="bid"] {
+  border-color: rgba(var(--sf-bid-rgb), 0.28);
+}
+
+.sidebar-out[data-tone="ask"] {
+  border-color: rgba(var(--sf-ask-rgb), 0.28);
+}
+
+.sidebar-out[data-tone="cobalt"] {
+  border-color: rgba(var(--sf-cobalt-rgb), 0.28);
+}
+
+.sidebar-out > *:not(.sidebar-out-glow) {
+  position: relative;
+  z-index: 1;
+}
+
+.sidebar-out-glow {
+  position: absolute;
+  top: -78px;
+  right: -54px;
+  width: 196px;
+  height: 196px;
+  border-radius: 9999px;
+  pointer-events: none;
+  z-index: 0;
+  filter: blur(22px);
+  opacity: 0.75;
+  background: radial-gradient(
+    circle,
+    rgba(var(--sf-cobalt-rgb), 0.2),
+    transparent 70%
+  );
+  animation: sfOutDrift 14s ease-in-out infinite alternate;
+}
+
+.sidebar-out[data-tone="bid"] .sidebar-out-glow {
+  background: radial-gradient(
+    circle,
+    rgba(var(--sf-bid-rgb), 0.2),
+    transparent 70%
+  );
+}
+
+.sidebar-out[data-tone="ask"] .sidebar-out-glow {
+  background: radial-gradient(
+    circle,
+    rgba(var(--sf-ask-rgb), 0.22),
+    transparent 70%
+  );
+}
+
+@keyframes sfOutDrift {
+  0% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(-28px, 14px, 0) scale(1.1);
+  }
+  100% {
+    transform: translate3d(-8px, 28px, 0) scale(0.95);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sidebar-out-glow {
+    animation: none !important;
+  }
 }
 
 .sidebar-range {

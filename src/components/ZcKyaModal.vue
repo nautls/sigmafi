@@ -8,10 +8,12 @@ import {
 } from "@zhuowenli/vue-feather-icons";
 import { onBeforeUnmount, onMounted } from "vue";
 import { useUIStore } from "@/stories";
+import { explorerHomeUrl } from "@/utils/explorerUtils";
 
 const props = withDefaults(
   defineProps<{
     canDismiss?: boolean;
+    section?: "sigmafi" | "lithos";
   }>(),
   {
     canDismiss: false
@@ -112,7 +114,7 @@ onBeforeUnmount(() => document.removeEventListener("keydown", onKey));
               <span>
                 Every transaction can be viewed via
                 <a
-                  href="https://explorer.ergoplatform.com"
+                  :href="explorerHomeUrl(props.section)"
                   target="_blank"
                   rel="noopener noreferrer"
                   class="inline-flex items-center gap-0.5 font-semibold text-[color:var(--sf-cobalt)] hover:underline"

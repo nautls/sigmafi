@@ -55,6 +55,7 @@ import {
   ZC_SCRIPTS
 } from "../contracts";
 import { ZcApiError } from "../errors";
+import { ZcExplorerClient } from "../explorerClient";
 import {
   DEFAULT_MAINNET_HERGMES_URL,
   HergmesRelayLike,
@@ -65,6 +66,7 @@ import {
 } from "../hergmesClient";
 import { ZcJson } from "../json";
 import { buildMarketBook, ZcMatcher } from "../matcher";
+import { YieldCurve } from "../pricing";
 import { ZcGraphqlEngine } from "../reads";
 import { resolverCacheStorageKey, ResolverStorageLike, ZcResolver } from "../resolver";
 import { encodeBytes, encodeInt, encodeLong, encodeLongs, encodeTokenPairs } from "../tx/encoding";
@@ -77,6 +79,16 @@ import {
   WALLET_ERG_TOKEN_ID,
   ZcWalletOverlayManager
 } from "../walletOverlay";
+import type { ZcOfferSummary } from "@/types/zc";
+import {
+  addressUrlFor,
+  boxUrlFor,
+  explorerHomeUrl,
+  explorerTxUrl,
+  setSelectedExplorerEndpoint,
+  tokenUrlFor
+} from "@/utils/explorerUtils";
+import { bestBorrowClearingQuote } from "@/utils/zcMath";
 
 function assert(cond: unknown, msg: string): asserts cond {
   if (!cond) throw new Error(`Assertion failed: ${msg}`);
@@ -233,7 +245,7 @@ class MockRelay implements HergmesRelayLike {
   restParametersCalls = 0;
 
   statusHandler: () => Promise<Status> = async () => ({
-    version: "0.2.0",
+    version: "0.4.0",
     network: "mainnet",
     tip: { height: 1_500_000, headerId: hexId("100") },
     ready: true
@@ -770,6 +782,26 @@ async function main(): Promise<void> {
     const histBox = mapHergmesBox(makeConfirmedBox({ boxId: hexId("77") }));
     historical.boxesResult.set(histBox.boxId, histBox);
 
+    const spentOnHergmesId = hexId("77");
+    const spentTxId = hexId("7701");
+    relay.restBoxHandler = async (id) => {
+      if (id === spentOnHergmesId) {
+        return {
+          boxId: spentOnHergmesId,
+          transactionId: hexId("7700"),
+          value: "1200000000",
+          index: 0,
+          creationHeight: 1_499_990,
+          inclusionHeight: 1_499_991,
+          ergoTree: "0008cd02",
+          assets: [],
+          additionalRegisters: {},
+          spentBy: { transactionId: spentTxId, pending: false }
+        };
+      }
+      throw new RelayError(404, `Box ${id} not found`, { code: "box_not_found" });
+    };
+
     const client = new ZcHergmesClient("https://relay.example.com", {
       network: Network.Mainnet,
       debounceMs: 10,
@@ -777,10 +809,13 @@ async function main(): Promise<void> {
       createRelay: () => relay
     });
 
-    // Historical delegation works directly
-    const histBoxes = await client.fetchBoxesByIds([histBox.boxId]);
-    assertEq(histBoxes.get(histBox.boxId)?.boxId, histBox.boxId, "fetchBoxesByIds delegates");
-    assertEq(historical.boxCalls.length, 1, "historical fetchBoxesByIds called");
+    // fetchBoxesByIds serves spent boxes directly from Hergmes >= 0.4.0 with 0 Explorer calls
+    const hergmesBoxes = await client.fetchBoxesByIds([spentOnHergmesId, hexId("78")]);
+    assertEq(hergmesBoxes.get(spentOnHergmesId)?.boxId, spentOnHergmesId, "fetchBoxesByIds serves spent box from Hergmes");
+    assertEq(hergmesBoxes.get(spentOnHergmesId)?.spentTransactionId, spentTxId, "spentBy.transactionId mapped");
+    assertEq(hergmesBoxes.get(spentOnHergmesId)?.spentPending, false, "confirmed spentBy sets spentPending=false");
+    assertEq(hergmesBoxes.has(hexId("78")), false, "404 on Hergmes >= 0.4.0 returns absent without Explorer");
+    assertEq(historical.boxCalls.length, 0, "Explorer historical fetchBoxesByIds NOT called on >= 0.4.0 relay");
 
     await client.fetchTransactionsByIds([hexId("88")]);
     assertEq(historical.txIdCalls.length, 1, "fetchTransactionsByIds delegates");
@@ -915,6 +950,50 @@ async function main(): Promise<void> {
         relay.restBoxCalls.includes(externalWalletBoxId),
       "only non-live ids hit REST /v1/boxes/{id}"
     );
+
+    // fetchBoxesByIds while live: serves live unspent box from cache + confirmed/mempool spent boxes from REST, 0 Explorer calls
+    const restCallsBefore = relay.restBoxCalls.length;
+    const allBoxes = await client.fetchBoxesByIds([
+      liveBox.boxId,
+      spentBox.boxId,
+      externalWalletBoxId,
+      blockSpentBoxId,
+      unknownBoxId
+    ]);
+    assertEq(allBoxes.get(liveBox.boxId)?.spentTransactionId, null, "live unspent box has null spentTransactionId");
+    assertEq(allBoxes.get(spentBox.boxId)?.spentTransactionId, hexId("ee2"), "mempool-spent box carries spentTransactionId");
+    assertEq(allBoxes.get(spentBox.boxId)?.spentPending, true, "mempool-spent box marks spentPending=true");
+    assertEq(allBoxes.get(blockSpentBoxId)?.spentTransactionId, hexId("ee3"), "block-spent box carries spentTransactionId");
+    assertEq(allBoxes.get(blockSpentBoxId)?.spentPending, false, "block-spent box marks spentPending=false");
+    assertEq(allBoxes.get(externalWalletBoxId)?.spentTransactionId, null, "external unspent box mapped cleanly");
+    assertEq(allBoxes.has(unknownBoxId), false, "unknown box stays absent");
+    assert(
+      !relay.restBoxCalls.slice(restCallsBefore).includes(liveBox.boxId),
+      "fetchBoxesByIds served live unspent box without REST call"
+    );
+    assertEq(historical.boxCalls.length, 0, "0 Explorer box calls on >= 0.4.0 relay");
+
+    // Legacy relay (< 0.4.0) falls back to historicalClient on 404 for spent boxes
+    const legacyRelay = new MockRelay();
+    legacyRelay.statusHandler = async () => ({
+      version: "0.3.1",
+      network: "mainnet",
+      tip: { height: 1_500_040, headerId: hexId("a40") },
+      ready: true
+    });
+    const legacyHistorical = new MockHistoricalClient();
+    legacyHistorical.boxesResult.set(histBox.boxId, histBox);
+    const legacyClient = new ZcHergmesClient("https://legacy.example.com", {
+      network: Network.Mainnet,
+      debounceMs: 10,
+      historicalClient: legacyHistorical,
+      createRelay: () => legacyRelay
+    });
+    await legacyClient.start();
+    const legacyRes = await legacyClient.fetchBoxesByIds([histBox.boxId]);
+    assertEq(legacyRes.get(histBox.boxId)?.boxId, histBox.boxId, "legacy relay < 0.4.0 falls back on 404");
+    assertEq(legacyHistorical.boxCalls.length, 1, "historical fallback called once for legacy relay");
+    legacyClient.dispose();
 
     // Non-404 REST error must throw ZcApiError (not silently report absent)
     relay.restBoxHandler = async () => {
@@ -1182,10 +1261,20 @@ async function main(): Promise<void> {
       ]
     });
 
+    // Also test mempool-spent origin stays transient (not persisted) until confirmed
+    const pendingMinterBox: ChainBox = {
+      ...makeOrderBox(hexId("0b8"), hexId("bb08"), 1_500_010),
+      spentTransactionId: hexId("bb88"),
+      spentPending: true,
+      spendingHeight: null
+    };
+    hist.boxesResult.set(pendingMinterBox.boxId, pendingMinterBox);
+
     // Also test confirmed origin with bigint terms & held amount persistence
     const spentMinterBox: ChainBox = {
       ...makeOrderBox(hexId("0b9"), hexId("bb09"), 1_499_990),
       spentTransactionId: hexId("bb10"),
+      spentPending: false,
       spendingHeight: 1_499_995
     };
     hist.boxesResult.set(spentMinterBox.boxId, spentMinterBox);
@@ -1201,15 +1290,16 @@ async function main(): Promise<void> {
     });
 
     await resolver1.warmForBook(confBook);
-    await resolver1.resolveOrigins([spentMinterBox.boxId], 1_500_011);
+    await resolver1.resolveOrigins([pendingMinterBox.boxId, spentMinterBox.boxId], 1_500_011);
     assertEq(resolver1.knownDisclosed(pendOrder, 1_500_011), true, "mined order disclosed cleanly");
+    assertEq(resolver1.knownOrigin(pendingMinterBox.boxId)?.txId, hexId("bb88"), "pending origin resolved in memory");
     assertEq(resolver1.knownOrigin(spentMinterBox.boxId)?.txId, hexId("bb10"), "origin resolved");
     assert(
       store.has(resolverCacheStorageKey("mainnet")),
       `persisted under key ${resolverCacheStorageKey("mainnet")} (commit ${ZC_PINNED_COMMIT})`
     );
 
-    // Rehydrate fresh resolver from same storage -> 0 historical calls needed!
+    // Rehydrate fresh resolver from same storage -> confirmed origin hydrated, pending origin NOT persisted!
     const hist2 = new MockHistoricalClient();
     const resolver2 = new ZcResolver(() => hist2, {
       network: "mainnet",
@@ -1218,6 +1308,7 @@ async function main(): Promise<void> {
     });
     assertEq(resolver2.knownScript(partyHash), partyTree, "script hydrated from storage");
     assertEq(resolver2.knownOrigin(spentMinterBox.boxId)?.txId, hexId("bb10"), "origin hydrated");
+    assertEq(resolver2.knownOrigin(pendingMinterBox.boxId), null, "pending mempool origin NOT persisted to storage");
     await resolver2.warmForBook(confBook);
     assertEq(hist2.txIdCalls.length, 0, "rehydrated resolver makes 0 tx calls");
 
@@ -1645,7 +1736,309 @@ async function main(): Promise<void> {
     hergmes.dispose();
   });
 
-  console.log("\nAll 13 SigmaFi V2 Hergmes verification suites passed!");
+  await runSuite("14. Fills latency fixes: resolver dedup, Explorer 2-page limiter + 429 retry & superset fills cache", async () => {
+    // 14a. Concurrent ZcResolver.resolveOrigins & resolveDisclosures deduplicate identical in-flight calls
+    const hist = new MockHistoricalClient();
+    const orderScript = getZcScript("Order", "ERG");
+    const partyTree = `0008cd02${"55".repeat(32)}`;
+    const partyHash = hex.encode(blake2b256(hex.decode(partyTree)));
+    const liqHash = "caa76cff5dc32ccc9546daa3025f4a051690d5970528ce9198b63fd3a76ba8fb";
+    const originId = hexId("e14");
+    const discTxId = hexId("e15");
+
+    const slowOriginBox: ChainBox = {
+      boxId: originId,
+      transactionId: discTxId,
+      value: 20_000_000_000n,
+      index: 0,
+      creationHeight: 1_500_000,
+      settlementHeight: 1_500_000,
+      ergoTree: orderScript.ergoTreeHex,
+      assets: [],
+      additionalRegisters: {
+        R4: encodeLongs([12_000_000_000n, 10_000_000_000n, 1_500_000n, 1_510_000n, 1_505_000n, 5_000_000n, 0n]),
+        R5: encodeTokenPairs([]),
+        R6: encodeBytes(hex.decode(partyHash)),
+        R7: encodeBytes(hex.decode(liqHash))
+      },
+      spentTransactionId: hexId("e16"),
+      spendingHeight: 1_500_002
+    };
+    hist.boxesResult.set(originId, slowOriginBox);
+    hist.txsResult.set(discTxId, {
+      transactionId: discTxId,
+      inclusionHeight: 1_500_000,
+      timestamp: 1_700_000_000_000,
+      inputs: [{ boxId: hexId("001"), index: 0, extension: {}, box: null }],
+      dataInputs: [],
+      outputs: [{ ...slowOriginBox, boxId: hexId("002"), ergoTree: partyTree }]
+    });
+
+    const origFetchBoxes = hist.fetchBoxesByIds.bind(hist);
+    hist.fetchBoxesByIds = async (ids: readonly string[]) => {
+      await sleep(25);
+      return origFetchBoxes(ids);
+    };
+    const origFetchTxs = hist.fetchTransactionsByIds.bind(hist);
+    hist.fetchTransactionsByIds = async (ids: readonly string[]) => {
+      await sleep(25);
+      return origFetchTxs(ids);
+    };
+
+    const resolver = new ZcResolver(() => hist, { storage: null });
+    const rec = readZcBox(slowOriginBox) as ZcOrder;
+    await Promise.all([
+      resolver.resolveOrigins([originId], 1_500_010),
+      resolver.resolveOrigins([originId], 1_500_010),
+      resolver.resolveDisclosures([rec], 1_500_010),
+      resolver.resolveDisclosures([rec], 1_500_010)
+    ]);
+    assertEq(hist.boxCalls.length, 1, "concurrent resolveOrigins deduplicated to 1 fetch");
+    assertEq(hist.txIdCalls.length, 1, "concurrent resolveDisclosures deduplicated to 1 fetch");
+
+    // 14b. ZcExplorerClient enforces <= 2 concurrent history pages and retries on 429
+    const origGlobalFetch = globalThis.fetch;
+    let activeHistory = 0;
+    let maxActiveHistory = 0;
+    let retriedOnce = false;
+    let explorerCalls = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/addresses/") && url.includes("/transactions")) {
+        explorerCalls++;
+        activeHistory++;
+        if (activeHistory > maxActiveHistory) maxActiveHistory = activeHistory;
+        await sleep(20);
+        activeHistory--;
+        if (!retriedOnce) {
+          retriedOnce = true;
+          return new Response(
+            JSON.stringify({ error: "busy", status: 429, reason: "At most 2 history pages" }),
+            { status: 429, headers: { "Retry-After": "0.3" } }
+          );
+        }
+        return new Response(JSON.stringify({ items: [], total: 0 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      return origGlobalFetch(input);
+    }) as typeof fetch;
+
+    try {
+      const exClient = new ZcExplorerClient("https://custom-explorer.example.com/v1");
+      await exClient.fetchTransactionsByAddresses(["addr1", "addr2", "addr3"], 1_500_000, 1);
+      assert(maxActiveHistory <= 2, `history concurrency capped at <= 2 (saw ${maxActiveHistory})`);
+      assertEq(explorerCalls, 4, "3 address fetches + 1 retry after initial 429");
+    } finally {
+      globalThis.fetch = origGlobalFetch;
+    }
+
+    // 14c. ZcGraphqlEngine superset fillsCache serves 7d, 10d, and +1 block from 1 scan
+    let histAddrCalls = 0;
+    const origFetch2 = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("mock-ex.example.com/v1/networkState")) {
+        return new Response(
+          JSON.stringify({ height: 1_500_000, lastBlockId: hexId("f01"), network: "mainnet" }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (url.includes("mock-ex.example.com/v1/boxes/unspent/")) {
+        return new Response(JSON.stringify({ items: [], total: 0 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      if (url.includes("mock-ex.example.com/v1/addresses/") && url.includes("/transactions")) {
+        histAddrCalls++;
+        await sleep(15);
+        return new Response(JSON.stringify({ items: [], total: 0 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      return origFetch2(input);
+    }) as typeof fetch;
+
+    try {
+      const exEngine = new ZcGraphqlEngine("https://mock-ex.example.com/v1", "explorer");
+      await exEngine.refresh(true);
+      // Simultaneous 7d + 10d requests share 1 in-flight scan (3 address calls)
+      await Promise.all([
+        exEngine.listFillsRaw("ERG", { fromHeight: 1_500_000 - 5040 }),
+        exEngine.listFillsRaw("ERG", { fromHeight: 1_500_000 - 7200 })
+      ]);
+      assertEq(histAddrCalls, 3, "concurrent 7d + 10d fill requests share 1 scan (3 address queries)");
+      // Follow-up 10d + next-block requests hit superset cache (0 new calls)
+      await exEngine.listFillsRaw("ERG", { fromHeight: 1_500_001 - 7200 });
+      await exEngine.listFillsRaw("ERG", { fromHeight: 1_500_001 - 5040 });
+      assertEq(histAddrCalls, 3, "subsequent 10d and +1 block queries served from superset cache");
+    } finally {
+      globalThis.fetch = origFetch2;
+    }
+  });
+
+  await runSuite("15. Fee-adjusted borrow clearing quote clears ERG OfferCurve across slack window", async () => {
+    const h = 1_930_505;
+    const maturity = 1_944_000;
+    const ergOffer: ZcOfferSummary = {
+      id: hexId("a15"),
+      boxId: hexId("a15"),
+      chainId: hexId("a15"),
+      txId: hexId("b15"),
+      created: 1_929_582,
+      market: "ERG",
+      capital: 30,
+      funded: 30,
+      boxErg: 30,
+      minYieldBps: 10_000,
+      minBlocks: 5_040,
+      maxBlocks: 262_800,
+      floor: 125,
+      oracleAge: 30,
+      fee: 0.005,
+      reserve: 0.05,
+      rewardNow: 0.005,
+      minPrice: 0.000000001,
+      expiry: 1_951_181,
+      delivery: "dutch",
+      shares: null,
+      tokenBudget: null,
+      status: "ok",
+      reasons: [],
+      reason: null,
+      ok: true,
+      pending: false,
+      owner: false,
+      points: [
+        { d: 5_040, y: 12_901 },
+        { d: 18_606, y: 12_490 }
+      ],
+      checks: []
+    };
+
+    const q = bestBorrowClearingQuote([ergOffer], {
+      market: "ERG",
+      principal: 1,
+      maturity,
+      height: h,
+      cover: 125
+    });
+    assert(q !== null, "found clearing quote for 1 ERG borrow");
+    assert(q.feeImpactBps > 900, `1 ERG ~19d batcher fee impact > 900 bps (got ${q.feeImpactBps})`);
+
+    // Verify exact YieldCurve.accepts across all 3 slack blocks (h+1 .. h+3) against offerCost = 1.005 ERG
+    const curve = new YieldCurve(10_000n, [
+      [12_901n, 5_040n],
+      [12_490n, 18_606n]
+    ]);
+    const repayRaw = BigInt(Math.ceil(q.clearingRepayment * 1e9));
+    const costRaw = 1_000_000_000n + 5_000_000n;
+    for (let hCheck = h + 1; hCheck <= h + 3; hCheck++) {
+      assert(
+        curve.accepts(repayRaw, 1n, costRaw, 1n, BigInt(maturity - hCheck)),
+        `clearing repayment clears OfferCurve at h=${hCheck}`
+      );
+    }
+
+    // Capital overflow returns null rather than falsely claiming fill
+    const tooLarge = bestBorrowClearingQuote([ergOffer], {
+      market: "ERG",
+      principal: 50,
+      maturity,
+      height: h,
+      cover: 125
+    });
+    assertEq(tooLarge, null, "principal above offer capital returns null");
+
+    // SigUSD token offer does NOT add ERG batcherFee to SigUSD cost, and enforces minFillBps
+    const usdOffer: ZcOfferSummary = {
+      ...ergOffer,
+      id: hexId("c15"),
+      boxId: hexId("c15"),
+      chainId: hexId("c15"),
+      market: "SigUSD",
+      capital: 1_000,
+      funded: 1_000,
+      points: [
+        { d: 5_040, y: 1_200 },
+        { d: 18_606, y: 1_200 }
+      ],
+      minYieldBps: 1_200,
+      tokenBudget: {
+        originalCapital: 1_000,
+        totalErgBudget: 0.5,
+        minFillBps: 500, // 5% = 50 SigUSD min fill
+        rewardBudget: 0.1
+      }
+    };
+    const usdTooSmall = bestBorrowClearingQuote([usdOffer], {
+      market: "SigUSD",
+      principal: 20,
+      maturity,
+      height: h,
+      cover: 125
+    });
+    assertEq(usdTooSmall, null, "SigUSD borrow below minFillBps returns null");
+    const usdOk = bestBorrowClearingQuote([usdOffer], {
+      market: "SigUSD",
+      principal: 100,
+      maturity,
+      height: h,
+      cover: 125
+    });
+    assert(usdOk !== null, "SigUSD borrow above minFillBps clears");
+    assertEq(usdOk.batcherFee, 0, "SigUSD offerCost excludes ERG batcherFee");
+    assert(usdOk.feeImpactBps <= 5, `SigUSD fee impact near zero (got ${usdOk.feeImpactBps})`);
+  });
+
+  await runSuite("16. Default explorer links point to ErgoScan and follow switched explorer endpoints", async () => {
+    setSelectedExplorerEndpoint("sigmafi", "");
+    setSelectedExplorerEndpoint("lithos", "");
+
+    // Default mainnet links point to ErgoScan across both SigmaFi and Lithos
+    assertEq(explorerHomeUrl("sigmafi"), "https://ergoscan.me/", "SigmaFi defaults to ErgoScan");
+    assertEq(explorerHomeUrl("lithos"), "https://ergoscan.me/", "Lithos defaults to ErgoScan");
+    assertEq(explorerTxUrl("abc123", "lithos"), "https://ergoscan.me/tx/abc123", "Lithos tx defaults to ErgoScan");
+    assertEq(boxUrlFor("box1", "tx1", "lithos"), "https://ergoscan.me/box/box1", "Lithos box defaults to ErgoScan");
+    assertEq(tokenUrlFor("tok1"), "https://ergoscan.me/token/tok1", "token link defaults to ErgoScan");
+    assertEq(addressUrlFor("addr1"), "https://ergoscan.me/address/addr1", "address link defaults to ErgoScan");
+
+    // Switching Lithos to Official Explorer updates Lithos links without changing SigmaFi
+    setSelectedExplorerEndpoint("lithos", "https://api.ergoplatform.com/api/v1");
+    assertEq(explorerHomeUrl("lithos"), "https://explorer.ergoplatform.com/", "Lithos switches to Official Explorer");
+    assertEq(
+      explorerTxUrl("abc123", "lithos"),
+      "https://explorer.ergoplatform.com/en/transactions/abc123",
+      "Lithos tx follows Official Explorer"
+    );
+    assertEq(
+      boxUrlFor("box1", "tx1", "lithos"),
+      "https://explorer.ergoplatform.com/en/transactions/tx1",
+      "Lithos box falls back to tx page on Official Explorer"
+    );
+    assertEq(explorerHomeUrl("sigmafi"), "https://ergoscan.me/", "SigmaFi stays on ErgoScan");
+
+    // Clearing Lithos override lets it inherit SigmaFi's selected explorer
+    setSelectedExplorerEndpoint("lithos", "");
+    setSelectedExplorerEndpoint("sigmafi", "https://api.ergoplatform.com/api/v1");
+    assertEq(explorerHomeUrl("sigmafi"), "https://explorer.ergoplatform.com/", "SigmaFi switches to Official Explorer");
+    assertEq(explorerHomeUrl("lithos"), "https://explorer.ergoplatform.com/", "Lithos inherits SigmaFi selection");
+
+    // Custom explorer endpoint maps cleanly
+    setSelectedExplorerEndpoint("lithos", "https://custom.ergo.example/api/v1");
+    assertEq(explorerHomeUrl("lithos"), "https://custom.ergo.example/", "custom explorer origin preserved");
+
+    // Reset back to default restores ErgoScan
+    setSelectedExplorerEndpoint("sigmafi", "");
+    setSelectedExplorerEndpoint("lithos", "");
+    assertEq(explorerHomeUrl("sigmafi"), "https://ergoscan.me/", "SigmaFi restored to ErgoScan");
+    assertEq(explorerHomeUrl("lithos"), "https://ergoscan.me/", "Lithos restored to ErgoScan");
+  });
+
+  console.log("\nAll 16 SigmaFi V2 Hergmes verification suites passed!");
 }
 
 main().catch((err) => {

@@ -22,7 +22,6 @@ import { VERIFIED_ASSETS } from "@/maps/verifiedAssets";
 import {
   buildZcAction,
   createZcTxDeps,
-  explorerTxUrl,
   formatNautilusError,
   quoteZcAction,
   resolveWalletLendStep,
@@ -35,7 +34,7 @@ import {
   ZcTxQuote
 } from "@/services/zcTx";
 import { useChainStore, useWalletStore, useZcStore } from "@/stories";
-import { shortenString, showToast } from "@/utils";
+import { explorerTxUrl, shortenString, showToast } from "@/utils";
 import {
   formatMarketAmount,
   formatNumber,

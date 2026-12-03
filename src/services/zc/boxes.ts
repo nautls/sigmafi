@@ -88,6 +88,7 @@ export interface ChainBox {
   readonly assets: readonly ChainAsset[];
   readonly additionalRegisters: Readonly<Record<string, string>>;
   readonly spentTransactionId?: string | null;
+  readonly spentPending?: boolean;
   readonly spendingHeight?: number | null;
 }
 

@@ -46,6 +46,7 @@ import {
   ZcWalletToken,
   ZcWrappedTokenInfo
 } from "@/types/zc";
+import { getSelectedExplorerEndpoint, setSelectedExplorerEndpoint } from "@/utils/explorerUtils";
 import { getNetworkType } from "@/utils/otherUtils";
 import {
   DAY_BLOCKS,
@@ -78,7 +79,6 @@ export type ZcDataSource = "hergmes" | "explorer" | "graphql" | "lithos";
 
 const DATA_SOURCE_KEY = "sigmafi.zc.dataSource";
 const HERGMES_URL_KEY = "sigmafi.zc.hergmesUrl";
-const EXPLORER_URL_KEY = "sigmafi.zc.explorerUrl";
 const GRAPHQL_URL_KEY = "sigmafi.zc.graphqlUrl";
 const BASE_URL_KEY = "sigmafi.zc.baseUrl";
 const API_KEY_STORAGE = "sigmafi.zc.apiKey";
@@ -200,24 +200,12 @@ export function setZcDataSource(source: ZcDataSource): void {
 }
 
 export function getZcExplorerUrl(): string {
-  try {
-    const stored = localStorage.getItem(EXPLORER_URL_KEY);
-    if (stored !== null && stored.trim()) return stored.trim();
-  } catch {
-    // storage unavailable
-  }
-  return getDefaultZcExplorerUrl();
+  return getSelectedExplorerEndpoint("sigmafi") || getDefaultZcExplorerUrl();
 }
 
 export function setZcExplorerUrl(url: string): void {
-  const clean = url.trim();
-  try {
-    if (clean) localStorage.setItem(EXPLORER_URL_KEY, clean);
-    else localStorage.removeItem(EXPLORER_URL_KEY);
-  } catch {
-    // storage unavailable
-  }
-  const effective = clean || getDefaultZcExplorerUrl();
+  setSelectedExplorerEndpoint("sigmafi", url);
+  const effective = getZcExplorerUrl();
   const source = getZcDataSource();
   if (source === "explorer") {
     zcGraphqlEngine.setTransport("explorer", effective);

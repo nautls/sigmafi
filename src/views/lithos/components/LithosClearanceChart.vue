@@ -10,7 +10,7 @@ import {
   LithosClearancePoint,
   LithosMarketSnapshot
 } from "@/services/lithos";
-import { shortenString, showToast } from "@/utils";
+import { boxUrlFor, shortenString, showToast } from "@/utils";
 import { formatNumber } from "@/utils/zcMath";
 
 const props = defineProps<{
@@ -497,7 +497,7 @@ function copyId(val: string, label: string) {
                     YOU
                   </span>
                   <a
-                    :href="`https://sigmaspace.io/en/box/${pt.box.box.boxId}`"
+                    :href="boxUrlFor(pt.box.box.boxId, pt.box.box.transactionId, 'lithos')"
                     target="_blank"
                     rel="noopener noreferrer"
                     class="text-[color:var(--sf-cobalt)] hover:underline"

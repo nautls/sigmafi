@@ -13,7 +13,7 @@ import {
   LithosFeeHistoryReport,
   LithosMarketSnapshot
 } from "@/services/lithos";
-import { shortenString, showToast } from "@/utils";
+import { boxUrlFor, shortenString, showToast } from "@/utils";
 import { formatNumber } from "@/utils/zcMath";
 
 const props = defineProps<{
@@ -40,6 +40,7 @@ const INNER_H = SVG_H - PAD.t - PAD.b;
 
 interface BarItem {
   readonly id: string;
+  readonly txId: string;
   readonly side: "live" | "queue";
   readonly bid: bigint;
   readonly valueNano: bigint;
@@ -112,6 +113,7 @@ function toLiveBar(c: LithosCollateralBox, rankIdx: number): BarItem {
   const age = collateralAgeBlocks(c, props.snapshot.height);
   return {
     id: c.box.boxId,
+    txId: c.box.transactionId,
     side: "live",
     bid: c.priorityFee,
     valueNano: c.box.value,
@@ -129,6 +131,7 @@ function toLiveBar(c: LithosCollateralBox, rankIdx: number): BarItem {
 function toQueueBar(q: LithosFeeBookQueueEntry): BarItem {
   return {
     id: q.box.box.boxId,
+    txId: q.box.box.transactionId,
     side: "queue",
     bid: q.box.priorityFee,
     valueNano: q.box.box.value,
@@ -960,7 +963,7 @@ function tooltipLeftPct(cx: number): string {
             <copy-icon class="h-3 w-3" />
           </button>
           <a
-            :href="`https://sigmaspace.io/en/box/${selectedBar.id}`"
+            :href="boxUrlFor(selectedBar.id, selectedBar.txId, 'lithos')"
             target="_blank"
             rel="noopener noreferrer"
             class="inline-flex items-center gap-1 text-[color:var(--sf-cobalt)] hover:underline"

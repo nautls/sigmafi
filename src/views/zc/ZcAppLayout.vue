@@ -145,6 +145,7 @@ function saveEndpoint() {
 }
 
 function resetEndpoint() {
+  zc.updateExplorerUrl("");
   if (isValidHergmesUrl(zc.defaultHergmesUrl)) {
     feedModeInput.value = "hergmes";
     endpointInput.value = zc.defaultHergmesUrl;
@@ -153,7 +154,6 @@ function resetEndpoint() {
     feedModeInput.value = "explorer";
     endpointInput.value = zc.defaultExplorerUrl;
     zc.updateDataSource("explorer");
-    zc.updateExplorerUrl("");
   }
   feedOpen.value = false;
 }
@@ -797,7 +797,7 @@ const navItems = [
                     class="flex items-center justify-between gap-2 text-[10.5px]"
                   >
                     <span class="truncate text-[color:var(--sf-dim)]">
-                      History &amp; spent boxes via Explorer API
+                      Spent boxes via Hergmes · tx history via Explorer
                     </span>
                     <span
                       v-if="zc.mempoolActive && zc.streamPhase === 'live'"
@@ -928,6 +928,7 @@ const navItems = [
       <zc-kya-modal
         v-if="kyaOpen"
         :can-dismiss="ui.isKYAAccepted.value"
+        :section="route.name === 'zc-lithos' ? 'lithos' : 'sigmafi'"
         @close="kyaOpen = false"
       />
     </transition>

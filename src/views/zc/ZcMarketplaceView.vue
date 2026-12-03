@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import {
+  ArrowLeftIcon,
   ArrowRightIcon,
   LayersIcon,
   RefreshCwIcon,
@@ -8,12 +9,16 @@ import {
   ShieldIcon
 } from "@zhuowenli/vue-feather-icons";
 import { computed, onBeforeUnmount, reactive, ref, watch } from "vue";
-import { useRoute } from "vue-router";
+import { useRoute, useRouter } from "vue-router";
 import ExecutionPreviewModal, { ExecutionPreviewPayload } from "./components/ExecutionPreviewModal.vue";
 import MarketAskCard from "./components/MarketAskCard.vue";
 import MarketOfferCard from "./components/MarketOfferCard.vue";
 import MarketQuickFillModal from "./components/MarketQuickFillModal.vue";
-import MarketSimpleSidebar, { SimpleSidebarPrefill } from "./components/MarketSimpleSidebar.vue";
+import MarketSimpleSidebar, {
+  SimpleSidebarPrefill,
+  SimpleSidebarSide
+} from "./components/MarketSimpleSidebar.vue";
+import MarketSimpleView from "./components/MarketSimpleView.vue";
 import ZcSelect, { ZcSelectOption } from "./components/ZcSelect.vue";
 import MarketCoin from "@/components/MarketCoin.vue";
 import { zcApi, ZcTokenMeta } from "@/services/zcApi";
@@ -44,16 +49,33 @@ import {
 
 type ListingTab = "borrows" | "offers";
 type AskBoardSort = ZcSortKey | "cover" | "newest";
+type MarketViewMode = "simple" | "all";
 
 const route = useRoute();
+const router = useRouter();
 const zc = useZcStore();
 
+function resolveViewModeFromQuery(query: typeof route.query): MarketViewMode {
+  if (query.view === "all" || query.tab === "borrows" || query.tab === "offers") {
+    return "all";
+  }
+  return "simple";
+}
+
+const viewMode = ref<MarketViewMode>(resolveViewModeFromQuery(route.query));
 const listingTab = ref<ListingTab>(route.query.tab === "offers" ? "offers" : "borrows");
 
 watch(
-  () => route.query.tab,
-  (t) => {
-    if (t === "offers" || t === "borrows") listingTab.value = t;
+  () => [route.query.view, route.query.tab],
+  ([v, t]) => {
+    if (t === "offers" || t === "borrows") {
+      listingTab.value = t;
+      viewMode.value = "all";
+    } else if (v === "all") {
+      viewMode.value = "all";
+    } else if (v === "simple" || (!v && !t)) {
+      viewMode.value = "simple";
+    }
   }
 );
 
@@ -156,6 +178,61 @@ const quickFillAsk = ref<ZcAskSummary | null>(null);
 const sidebarPrefill = ref<SimpleSidebarPrefill | null>(null);
 const sidebarRef = ref<HTMLElement | null>(null);
 
+watch(
+  () => [
+    route.query.side,
+    route.query.days,
+    route.query.cover,
+    route.query.amount,
+    route.query.apr
+  ],
+  ([qSide, qDays, qCover, qAmount, qApr]) => {
+    const side: SimpleSidebarSide | undefined =
+      qSide === "lend" || qSide === "borrow" || qSide === "sell" ? qSide : undefined;
+    const days = typeof qDays === "string" ? Number(qDays) : undefined;
+    const cover = typeof qCover === "string" ? Number(qCover) : undefined;
+    const amount = typeof qAmount === "string" && qAmount.trim() ? qAmount.trim() : undefined;
+    const aprPct = typeof qApr === "string" ? Number(qApr) : undefined;
+    if (!side && !days && !cover && !amount && !aprPct) return;
+    sidebarPrefill.value = {
+      seq: Date.now(),
+      side: side ?? "lend",
+      ...(days && Number.isFinite(days) && days > 0 ? { days } : {}),
+      ...(cover && Number.isFinite(cover) && cover >= 125 ? { cover } : {}),
+      ...(amount ? { amount } : {}),
+      ...(aprPct && Number.isFinite(aprPct) && aprPct > 0 ? { aprPct } : {})
+    };
+  },
+  { immediate: true }
+);
+
+function openAllOffers(tab?: ListingTab) {
+  if (tab) listingTab.value = tab;
+  viewMode.value = "all";
+  const nextQuery: Record<string, string> = {};
+  for (const [k, v] of Object.entries(route.query)) {
+    if (typeof v === "string") nextQuery[k] = v;
+  }
+  nextQuery.view = "all";
+  nextQuery.tab = listingTab.value;
+  void router.push({ name: "zc-listings", query: nextQuery });
+  if (typeof window !== "undefined") {
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+}
+
+function openSimpleView() {
+  viewMode.value = "simple";
+  const nextQuery: Record<string, string> = {};
+  for (const [k, v] of Object.entries(route.query)) {
+    if (typeof v === "string" && k !== "view" && k !== "tab") nextQuery[k] = v;
+  }
+  void router.push({ name: "zc-listings", query: nextQuery });
+  if (typeof window !== "undefined") {
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+}
+
 const refreshing = computed(() => !!zc.oracle.refreshPending);
 const offerTargetBlocks = computed(() =>
   offerTargetDays.value > 0 ? offerTargetDays.value * DAY_BLOCKS : null
@@ -204,6 +281,8 @@ let fetchAc: AbortController | null = null;
 
 async function fetchListings() {
   if (fetchAc) fetchAc.abort();
+
+  if (viewMode.value !== "all") return;
 
   if (!zc.connected) {
     asksState.items = [];
@@ -316,6 +395,7 @@ watch(
 
 watch(
   [
+    viewMode,
     () => zc.connected,
     () => zc.revision,
     () => zc.refreshSeq,
@@ -396,6 +476,12 @@ async function loadMoreOffers() {
 
 // ── Search & Client-side Sorting ─────────────────────────────────────────────
 const qLower = computed(() => zc.searchQuery.trim().toLowerCase());
+
+watch(qLower, (next, prev) => {
+  if (next && next !== prev && viewMode.value === "simple") {
+    openAllOffers();
+  }
+});
 
 const displayedAsks = computed(() => {
   let list = asksState.items;
@@ -625,7 +711,9 @@ function prefillFromOffer(offer: ZcOfferSummary, side: "borrow" | "sell") {
     side,
     days: Math.max(7, Math.round(targetD / DAY_BLOCKS)),
     cover: offer.floor,
-    aprPct: Number((reqBps / 100).toFixed(2)),
+    // For borrow, keep auto mode so MarketSimpleSidebar computes the fee-inclusive clearing APR
+    // against this offer for whatever borrow amount the user enters.
+    ...(side === "sell" ? { aprPct: Number((reqBps / 100).toFixed(2)) } : {}),
     matchOfferId: offer.id
   };
 
@@ -650,12 +738,76 @@ function onBannerPointerMove(e: MouseEvent) {
 <template>
   <div class="relative flex flex-1 flex-col gap-5 pb-8">
     <!-- ================================================================
-         HERO HEADER PLATE — Landing-Styled Ambient Lights & Mode Toggle
+         INITIAL SIMPLE MARKET VIEW (CustomWebDocs Simple-Inspired)
          ================================================================ -->
-    <section
-      class="sf-bento market-hero relative overflow-hidden rounded-[26px] rounded-tl-[8px] px-5 py-5 sm:px-6"
-      @mousemove="onBannerPointerMove"
-    >
+    <market-simple-view
+      v-if="viewMode === 'simple'"
+      :market="zc.activeMarket"
+      :height="zc.height"
+      :oracle-price="zc.oracle.price"
+      :oracle-refreshing="refreshing"
+      :connected="zc.connected"
+      :revision="zc.revision"
+      :refresh-seq="zc.refreshSeq"
+      :unit="zc.durationUnit"
+      :total-asks-count="marketTelemetry.askCount"
+      :total-offers-count="marketTelemetry.offerCount"
+      :prefill="sidebarPrefill"
+      @preview="previewPayload = $event"
+      @view-all="openAllOffers"
+    />
+
+    <!-- ================================================================
+         ALL OFFERS VIEW — Full Card Grid & Filters
+         ================================================================ -->
+    <template v-else>
+      <!-- Matching Utility Mode Ribbon (Seamless Switch Back to Simple) -->
+      <div
+        class="market-ribbon flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[color:var(--sf-line)] bg-[color:var(--sf-card-glass)] px-3.5 py-2 backdrop-blur-md sm:px-4"
+      >
+        <div class="flex flex-wrap items-center gap-3">
+          <div class="sf-seg text-[11.5px]" role="tablist" aria-label="Market view mode">
+            <button
+              type="button"
+              role="tab"
+              aria-selected="false"
+              class="sf-seg-btn px-3 py-1"
+              @click="openSimpleView"
+            >
+              Simple
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected="true"
+              class="sf-seg-btn is-active tone-cobalt px-3 py-1"
+            >
+              All Offers
+            </button>
+          </div>
+
+          <span class="hidden text-[12px] text-[color:var(--sf-muted)] md:inline">
+            Browsing every live borrow request, bond resale, and standing lend offer.
+          </span>
+        </div>
+
+        <button
+          type="button"
+          class="sf-btn-outline inline-flex h-8 items-center gap-1.5 rounded-full px-3.5 text-[12px] font-semibold"
+          @click="openSimpleView"
+        >
+          <arrow-left-icon class="h-3.5 w-3.5 text-[color:var(--sf-cobalt)]" />
+          <span>Back to Simple view</span>
+        </button>
+      </div>
+
+      <!-- ================================================================
+           HERO HEADER PLATE — Landing-Styled Ambient Lights & Telemetry
+           ================================================================ -->
+      <section
+        class="sf-bento market-hero relative overflow-hidden rounded-[26px] rounded-tl-[8px] px-5 py-5 sm:px-6"
+        @mousemove="onBannerPointerMove"
+      >
       <!-- Ambient Gradient Light Orbs + Subtle Top Rim -->
       <div class="hero-orb-left" aria-hidden="true" />
       <div class="hero-orb-right" aria-hidden="true" />
@@ -1325,6 +1477,7 @@ function onBannerPointerMove(e: MouseEvent) {
         />
       </div>
     </div>
+    </template>
 
     <!-- Quick Fill Customization Modal (Window Orders / Partial Shares) -->
     <transition name="sf-modal">
@@ -1350,6 +1503,10 @@ function onBannerPointerMove(e: MouseEvent) {
 </template>
 
 <style scoped>
+.market-ribbon {
+  box-shadow: var(--sf-rim-top), 0 6px 20px -14px rgba(10, 16, 32, 0.2);
+}
+
 .market-hero {
   background: var(--sf-card-glass);
   backdrop-filter: blur(14px);

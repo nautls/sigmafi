@@ -5,7 +5,6 @@
  * All cryptographic serialization, coin selection, Nautilus v3 per-input signer mapping,
  * and post-build safety invariants live strictly inside `src/services/zc/tx/`.
  */
-import { Network } from "@fleet-sdk/common";
 import {
   buildZcAction,
   formatNautilusError,
@@ -81,12 +80,4 @@ export function createZcTxDeps(wallet: ReturnType<typeof useWalletStore>): ZcTxD
       return hc.checkTransaction(signedTx, signal);
     }
   };
-}
-
-export function explorerTxUrl(txId: string): string {
-  const base =
-    getNetworkType() === Network.Testnet
-      ? "https://testnet.ergoplatform.com/en/transactions"
-      : "https://ergexplorer.com/transactions";
-  return `${base}/${encodeURIComponent(txId)}`;
 }

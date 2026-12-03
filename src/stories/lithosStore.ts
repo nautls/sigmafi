@@ -44,6 +44,7 @@ import {
   isValidHergmesUrl
 } from "@/services/zcApi";
 import { getNetworkType } from "@/utils";
+import { getSelectedExplorerEndpoint, setSelectedExplorerEndpoint } from "@/utils/explorerUtils";
 
 export type LithosSourceMode = "hergmes" | "explorer";
 
@@ -72,7 +73,6 @@ export interface LithosTrackedPosition {
 }
 
 const LITHOS_SOURCE_KEY = "sigmafi.lithos.sourceMode";
-const LITHOS_EXPLORER_KEY = "sigmafi.lithos.explorerUrl";
 const EXPLORER_POLL_MS = 20_000;
 const COINBASE_REFRESH_MIN_MS = 12_000;
 const MAX_REFRESH_DELAY_MS = 5 * 60_000;
@@ -97,22 +97,12 @@ function readSavedSource(): LithosSourceMode {
   return "hergmes";
 }
 
-function readSavedExplorerUrl(): string {
-  try {
-    const v = localStorage.getItem(LITHOS_EXPLORER_KEY);
-    if (v && v.trim()) return v.trim();
-  } catch {
-    // ignore
-  }
-  return getZcExplorerUrl() || DEFAULT_LITHOS_EXPLORER_URL;
-}
-
 export const useLithosStore = defineStore("lithos", () => {
   const wallet = useWalletStore();
   const zc = useZcStore();
 
   const stream = new LithosHergmesStream();
-  const explorer = new LithosExplorerClient(readSavedExplorerUrl());
+  const explorer = new LithosExplorerClient(getSelectedExplorerEndpoint("lithos") || getZcExplorerUrl());
 
   const sourceMode = ref<LithosSourceMode>(readSavedSource());
   const explorerUrl = ref<string>(explorer.getEndpoint());
@@ -521,13 +511,9 @@ export const useLithosStore = defineStore("lithos", () => {
 
   function setExplorerUrl(url: string) {
     explorer.setEndpoint(url);
+    setSelectedExplorerEndpoint("lithos", explorer.getEndpoint());
     if (explorerUrl.value === explorer.getEndpoint()) return;
     explorerUrl.value = explorer.getEndpoint();
-    try {
-      localStorage.setItem(LITHOS_EXPLORER_KEY, explorerUrl.value);
-    } catch {
-      // ignore
-    }
     stopFeeHistoryReads();
     coinbaseRead?.abort();
     coinbaseRead = null;

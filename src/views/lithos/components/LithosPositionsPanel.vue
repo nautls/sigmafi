@@ -14,9 +14,8 @@ import {
   LITHOS_RETIRING_HOLD_BLOCKS,
   LithosCoinbaseBox
 } from "@/services/lithos";
-import { explorerTxUrl } from "@/services/zcTx";
 import { LithosPositionStage, useLithosStore, useWalletStore } from "@/stories";
-import { shortenString, showToast } from "@/utils";
+import { explorerTxUrl, shortenString, showToast } from "@/utils";
 import { formatNumber } from "@/utils/zcMath";
 
 const lithos = useLithosStore();
@@ -194,7 +193,8 @@ function openClaimForBoxes(boxes: readonly LithosCoinbaseBox[]) {
               v-if="pos.queueBox?.box.transactionId || pos.collateralBox?.box.transactionId"
               :href="
                 explorerTxUrl(
-                  (pos.queueBox?.box.transactionId || pos.collateralBox?.box.transactionId) as string
+                  (pos.queueBox?.box.transactionId || pos.collateralBox?.box.transactionId) as string,
+                  'lithos'
                 )
               "
               target="_blank"
