@@ -1,14 +1,25 @@
+import { Network } from "@fleet-sdk/core";
 import { ref } from "vue";
+import { getNetworkType } from "./otherUtils";
 import { ERG_TOKEN_ID } from "@/constants";
 
 type ExplorerSection = "sigmafi" | "lithos";
 
 const OFFICIAL_EXPLORER = "https://explorer.ergoplatform.com/";
+const TESTNET_EXPLORER = "https://testnet.ergoplatform.com/";
 const ERGOSCAN = "https://ergoscan.me/";
 const EXPLORER_KEYS = {
   sigmafi: "sigmafi.zc.explorerUrl",
   lithos: "sigmafi.lithos.explorerUrl"
 };
+
+function defaultExplorerHome(): string {
+  try {
+    return getNetworkType() === Network.Testnet ? TESTNET_EXPLORER : ERGOSCAN;
+  } catch {
+    return ERGOSCAN;
+  }
+}
 
 function readExplorerEndpoint(section: ExplorerSection): string {
   try {
@@ -39,15 +50,19 @@ export function setSelectedExplorerEndpoint(section: ExplorerSection, endpoint: 
 }
 
 export function explorerHomeUrl(section: ExplorerSection = "sigmafi"): string {
-  const endpoint = getSelectedExplorerEndpoint(section);
-  if (!endpoint) return OFFICIAL_EXPLORER;
+  // Match Lithos's store fallback chain: explicit Lithos selection -> SigmaFi selection -> default ErgoScan.
+  const endpoint =
+    section === "lithos"
+      ? getSelectedExplorerEndpoint("lithos") || getSelectedExplorerEndpoint("sigmafi")
+      : getSelectedExplorerEndpoint(section);
+  if (!endpoint) return defaultExplorerHome();
 
   try {
     const url = new URL(endpoint);
     if ((url.protocol !== "https:" && url.protocol !== "http:") || url.username || url.password) {
-      return OFFICIAL_EXPLORER;
+      return defaultExplorerHome();
     }
-    switch (url.hostname) {
+    switch (url.hostname.toLowerCase()) {
       case "api.ergoscan.me":
       case "ergoscan.me":
         return ERGOSCAN;
@@ -56,27 +71,27 @@ export function explorerHomeUrl(section: ExplorerSection = "sigmafi"): string {
         return OFFICIAL_EXPLORER;
       case "api-testnet.ergoplatform.com":
       case "testnet.ergoplatform.com":
-        return "https://testnet.ergoplatform.com/";
+        return TESTNET_EXPLORER;
     }
     const path = url.pathname.replace(/\/+$/, "").replace(/\/(?:api\/)?v\d+$|\/api$/, "");
     return `${url.origin}${path}/`;
   } catch {
-    return OFFICIAL_EXPLORER;
+    return defaultExplorerHome();
   }
 }
 
-export function tokenUrlFor(tokenId?: string) {
+export function tokenUrlFor(tokenId?: string, section: ExplorerSection = "sigmafi") {
   if (!tokenId || tokenId === ERG_TOKEN_ID) return;
 
-  const base = explorerHomeUrl();
+  const base = explorerHomeUrl(section);
   const path = base === ERGOSCAN ? "token" : "en/token";
   return new URL(`${path}/${encodeURIComponent(tokenId)}`, base).href;
 }
 
-export function addressUrlFor(address?: string) {
+export function addressUrlFor(address?: string, section: ExplorerSection = "sigmafi") {
   if (!address) return;
 
-  const base = explorerHomeUrl();
+  const base = explorerHomeUrl(section);
   const path = base === ERGOSCAN ? "address" : "en/addresses";
   return new URL(`${path}/${encodeURIComponent(address)}`, base).href;
 }

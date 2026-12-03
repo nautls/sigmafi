@@ -80,6 +80,14 @@ import {
   ZcWalletOverlayManager
 } from "../walletOverlay";
 import type { ZcOfferSummary } from "@/types/zc";
+import {
+  addressUrlFor,
+  boxUrlFor,
+  explorerHomeUrl,
+  explorerTxUrl,
+  setSelectedExplorerEndpoint,
+  tokenUrlFor
+} from "@/utils/explorerUtils";
 import { bestBorrowClearingQuote } from "@/utils/zcMath";
 
 function assert(cond: unknown, msg: string): asserts cond {
@@ -1986,7 +1994,51 @@ async function main(): Promise<void> {
     assert(usdOk.feeImpactBps <= 5, `SigUSD fee impact near zero (got ${usdOk.feeImpactBps})`);
   });
 
-  console.log("\nAll 15 SigmaFi V2 Hergmes verification suites passed!");
+  await runSuite("16. Default explorer links point to ErgoScan and follow switched explorer endpoints", async () => {
+    setSelectedExplorerEndpoint("sigmafi", "");
+    setSelectedExplorerEndpoint("lithos", "");
+
+    // Default mainnet links point to ErgoScan across both SigmaFi and Lithos
+    assertEq(explorerHomeUrl("sigmafi"), "https://ergoscan.me/", "SigmaFi defaults to ErgoScan");
+    assertEq(explorerHomeUrl("lithos"), "https://ergoscan.me/", "Lithos defaults to ErgoScan");
+    assertEq(explorerTxUrl("abc123", "lithos"), "https://ergoscan.me/tx/abc123", "Lithos tx defaults to ErgoScan");
+    assertEq(boxUrlFor("box1", "tx1", "lithos"), "https://ergoscan.me/box/box1", "Lithos box defaults to ErgoScan");
+    assertEq(tokenUrlFor("tok1"), "https://ergoscan.me/token/tok1", "token link defaults to ErgoScan");
+    assertEq(addressUrlFor("addr1"), "https://ergoscan.me/address/addr1", "address link defaults to ErgoScan");
+
+    // Switching Lithos to Official Explorer updates Lithos links without changing SigmaFi
+    setSelectedExplorerEndpoint("lithos", "https://api.ergoplatform.com/api/v1");
+    assertEq(explorerHomeUrl("lithos"), "https://explorer.ergoplatform.com/", "Lithos switches to Official Explorer");
+    assertEq(
+      explorerTxUrl("abc123", "lithos"),
+      "https://explorer.ergoplatform.com/en/transactions/abc123",
+      "Lithos tx follows Official Explorer"
+    );
+    assertEq(
+      boxUrlFor("box1", "tx1", "lithos"),
+      "https://explorer.ergoplatform.com/en/transactions/tx1",
+      "Lithos box falls back to tx page on Official Explorer"
+    );
+    assertEq(explorerHomeUrl("sigmafi"), "https://ergoscan.me/", "SigmaFi stays on ErgoScan");
+
+    // Clearing Lithos override lets it inherit SigmaFi's selected explorer
+    setSelectedExplorerEndpoint("lithos", "");
+    setSelectedExplorerEndpoint("sigmafi", "https://api.ergoplatform.com/api/v1");
+    assertEq(explorerHomeUrl("sigmafi"), "https://explorer.ergoplatform.com/", "SigmaFi switches to Official Explorer");
+    assertEq(explorerHomeUrl("lithos"), "https://explorer.ergoplatform.com/", "Lithos inherits SigmaFi selection");
+
+    // Custom explorer endpoint maps cleanly
+    setSelectedExplorerEndpoint("lithos", "https://custom.ergo.example/api/v1");
+    assertEq(explorerHomeUrl("lithos"), "https://custom.ergo.example/", "custom explorer origin preserved");
+
+    // Reset back to default restores ErgoScan
+    setSelectedExplorerEndpoint("sigmafi", "");
+    setSelectedExplorerEndpoint("lithos", "");
+    assertEq(explorerHomeUrl("sigmafi"), "https://ergoscan.me/", "SigmaFi restored to ErgoScan");
+    assertEq(explorerHomeUrl("lithos"), "https://ergoscan.me/", "Lithos restored to ErgoScan");
+  });
+
+  console.log("\nAll 16 SigmaFi V2 Hergmes verification suites passed!");
 }
 
 main().catch((err) => {

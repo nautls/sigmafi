@@ -145,6 +145,7 @@ function saveEndpoint() {
 }
 
 function resetEndpoint() {
+  zc.updateExplorerUrl("");
   if (isValidHergmesUrl(zc.defaultHergmesUrl)) {
     feedModeInput.value = "hergmes";
     endpointInput.value = zc.defaultHergmesUrl;
@@ -153,7 +154,6 @@ function resetEndpoint() {
     feedModeInput.value = "explorer";
     endpointInput.value = zc.defaultExplorerUrl;
     zc.updateDataSource("explorer");
-    zc.updateExplorerUrl("");
   }
   feedOpen.value = false;
 }
