@@ -210,6 +210,7 @@ function deserializeRoot(raw: unknown): ChainRootInfo | null {
  */
 export class ZcResolver {
   private readonly origins = new Map<string, ZcOrigin>();
+  private readonly pendingOrigins = new Map<string, ZcOrigin>();
   private readonly scripts = new Map<string, string>();
   private readonly roots = new Map<string, ChainRootInfo>();
   private readonly tokenMeta = new Map<string, GraphqlTokenInfo>();
@@ -252,6 +253,7 @@ export class ZcResolver {
     this.cancelPersistTimer();
     this.network = clean;
     this.origins.clear();
+    this.pendingOrigins.clear();
     this.scripts.clear();
     this.roots.clear();
     this.tokenMeta.clear();
@@ -265,6 +267,7 @@ export class ZcResolver {
    * confirmed origins, disclosed scripts, and chain roots intact across transport switches.
    */
   clearTransient(): void {
+    this.pendingOrigins.clear();
     this.tokenMeta.clear();
     this.missing.clear();
   }
@@ -276,6 +279,7 @@ export class ZcResolver {
   clear(options?: { purgePersisted?: boolean }): void {
     this.cancelPersistTimer();
     this.origins.clear();
+    this.pendingOrigins.clear();
     this.scripts.clear();
     this.roots.clear();
     this.tokenMeta.clear();
@@ -412,7 +416,8 @@ export class ZcResolver {
   }
 
   knownOrigin(token: string): ZcOrigin | null {
-    return this.origins.get(token.toLowerCase()) ?? null;
+    const id = token.toLowerCase();
+    return this.origins.get(id) ?? this.pendingOrigins.get(id) ?? null;
   }
 
   knownScript(hash: string): string | null {
@@ -474,13 +479,25 @@ export class ZcResolver {
       const box = boxes.get(id);
       const orig = box ? mintedOrigin(box) : null;
       if (orig) {
-        trimMap(this.origins);
-        if (!this.origins.has(id)) {
-          this._generation++;
-          added = true;
+        if (box?.spentPending) {
+          // Mempool spends can be dropped or replaced; keep transient and never persist until confirmed.
+          const prev = this.pendingOrigins.get(id);
+          if (!prev || prev.txId !== orig.txId) {
+            trimMap(this.pendingOrigins);
+            this.pendingOrigins.set(id, orig);
+            this._generation++;
+          }
+        } else {
+          this.pendingOrigins.delete(id);
+          trimMap(this.origins);
+          if (!this.origins.has(id)) {
+            this._generation++;
+            added = true;
+          }
+          this.origins.set(id, orig);
         }
-        this.origins.set(id, orig);
       } else if (cacheMisses) {
+        this.pendingOrigins.delete(id);
         this.miss(`o:${id}`, height);
       }
     }

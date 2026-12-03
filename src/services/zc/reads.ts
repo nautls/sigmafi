@@ -2309,7 +2309,13 @@ export class ZcGraphqlEngine {
 
     while (spending && hops < MAX_LOOKUP_HOPS) {
       hops++;
-      const txMap = await this.gql.fetchTransactionsByIds([spending], signal);
+      let txMap: Map<string, ChainTransaction>;
+      try {
+        txMap = await this.gql.fetchTransactionsByIds([spending], signal);
+      } catch (err) {
+        if (signal?.aborted || (err as Error)?.name === "AbortError") throw err;
+        break;
+      }
       const tx = txMap.get(spending);
       if (!tx) break;
       const nextOut = tx.outputs.find((out) => {

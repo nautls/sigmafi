@@ -233,7 +233,7 @@ class MockRelay implements HergmesRelayLike {
   restParametersCalls = 0;
 
   statusHandler: () => Promise<Status> = async () => ({
-    version: "0.2.0",
+    version: "0.4.0",
     network: "mainnet",
     tip: { height: 1_500_000, headerId: hexId("100") },
     ready: true
@@ -770,6 +770,26 @@ async function main(): Promise<void> {
     const histBox = mapHergmesBox(makeConfirmedBox({ boxId: hexId("77") }));
     historical.boxesResult.set(histBox.boxId, histBox);
 
+    const spentOnHergmesId = hexId("77");
+    const spentTxId = hexId("7701");
+    relay.restBoxHandler = async (id) => {
+      if (id === spentOnHergmesId) {
+        return {
+          boxId: spentOnHergmesId,
+          transactionId: hexId("7700"),
+          value: "1200000000",
+          index: 0,
+          creationHeight: 1_499_990,
+          inclusionHeight: 1_499_991,
+          ergoTree: "0008cd02",
+          assets: [],
+          additionalRegisters: {},
+          spentBy: { transactionId: spentTxId, pending: false }
+        };
+      }
+      throw new RelayError(404, `Box ${id} not found`, { code: "box_not_found" });
+    };
+
     const client = new ZcHergmesClient("https://relay.example.com", {
       network: Network.Mainnet,
       debounceMs: 10,
@@ -777,10 +797,13 @@ async function main(): Promise<void> {
       createRelay: () => relay
     });
 
-    // Historical delegation works directly
-    const histBoxes = await client.fetchBoxesByIds([histBox.boxId]);
-    assertEq(histBoxes.get(histBox.boxId)?.boxId, histBox.boxId, "fetchBoxesByIds delegates");
-    assertEq(historical.boxCalls.length, 1, "historical fetchBoxesByIds called");
+    // fetchBoxesByIds serves spent boxes directly from Hergmes >= 0.4.0 with 0 Explorer calls
+    const hergmesBoxes = await client.fetchBoxesByIds([spentOnHergmesId, hexId("78")]);
+    assertEq(hergmesBoxes.get(spentOnHergmesId)?.boxId, spentOnHergmesId, "fetchBoxesByIds serves spent box from Hergmes");
+    assertEq(hergmesBoxes.get(spentOnHergmesId)?.spentTransactionId, spentTxId, "spentBy.transactionId mapped");
+    assertEq(hergmesBoxes.get(spentOnHergmesId)?.spentPending, false, "confirmed spentBy sets spentPending=false");
+    assertEq(hergmesBoxes.has(hexId("78")), false, "404 on Hergmes >= 0.4.0 returns absent without Explorer");
+    assertEq(historical.boxCalls.length, 0, "Explorer historical fetchBoxesByIds NOT called on >= 0.4.0 relay");
 
     await client.fetchTransactionsByIds([hexId("88")]);
     assertEq(historical.txIdCalls.length, 1, "fetchTransactionsByIds delegates");
@@ -915,6 +938,50 @@ async function main(): Promise<void> {
         relay.restBoxCalls.includes(externalWalletBoxId),
       "only non-live ids hit REST /v1/boxes/{id}"
     );
+
+    // fetchBoxesByIds while live: serves live unspent box from cache + confirmed/mempool spent boxes from REST, 0 Explorer calls
+    const restCallsBefore = relay.restBoxCalls.length;
+    const allBoxes = await client.fetchBoxesByIds([
+      liveBox.boxId,
+      spentBox.boxId,
+      externalWalletBoxId,
+      blockSpentBoxId,
+      unknownBoxId
+    ]);
+    assertEq(allBoxes.get(liveBox.boxId)?.spentTransactionId, null, "live unspent box has null spentTransactionId");
+    assertEq(allBoxes.get(spentBox.boxId)?.spentTransactionId, hexId("ee2"), "mempool-spent box carries spentTransactionId");
+    assertEq(allBoxes.get(spentBox.boxId)?.spentPending, true, "mempool-spent box marks spentPending=true");
+    assertEq(allBoxes.get(blockSpentBoxId)?.spentTransactionId, hexId("ee3"), "block-spent box carries spentTransactionId");
+    assertEq(allBoxes.get(blockSpentBoxId)?.spentPending, false, "block-spent box marks spentPending=false");
+    assertEq(allBoxes.get(externalWalletBoxId)?.spentTransactionId, null, "external unspent box mapped cleanly");
+    assertEq(allBoxes.has(unknownBoxId), false, "unknown box stays absent");
+    assert(
+      !relay.restBoxCalls.slice(restCallsBefore).includes(liveBox.boxId),
+      "fetchBoxesByIds served live unspent box without REST call"
+    );
+    assertEq(historical.boxCalls.length, 0, "0 Explorer box calls on >= 0.4.0 relay");
+
+    // Legacy relay (< 0.4.0) falls back to historicalClient on 404 for spent boxes
+    const legacyRelay = new MockRelay();
+    legacyRelay.statusHandler = async () => ({
+      version: "0.3.1",
+      network: "mainnet",
+      tip: { height: 1_500_040, headerId: hexId("a40") },
+      ready: true
+    });
+    const legacyHistorical = new MockHistoricalClient();
+    legacyHistorical.boxesResult.set(histBox.boxId, histBox);
+    const legacyClient = new ZcHergmesClient("https://legacy.example.com", {
+      network: Network.Mainnet,
+      debounceMs: 10,
+      historicalClient: legacyHistorical,
+      createRelay: () => legacyRelay
+    });
+    await legacyClient.start();
+    const legacyRes = await legacyClient.fetchBoxesByIds([histBox.boxId]);
+    assertEq(legacyRes.get(histBox.boxId)?.boxId, histBox.boxId, "legacy relay < 0.4.0 falls back on 404");
+    assertEq(legacyHistorical.boxCalls.length, 1, "historical fallback called once for legacy relay");
+    legacyClient.dispose();
 
     // Non-404 REST error must throw ZcApiError (not silently report absent)
     relay.restBoxHandler = async () => {
@@ -1182,10 +1249,20 @@ async function main(): Promise<void> {
       ]
     });
 
+    // Also test mempool-spent origin stays transient (not persisted) until confirmed
+    const pendingMinterBox: ChainBox = {
+      ...makeOrderBox(hexId("0b8"), hexId("bb08"), 1_500_010),
+      spentTransactionId: hexId("bb88"),
+      spentPending: true,
+      spendingHeight: null
+    };
+    hist.boxesResult.set(pendingMinterBox.boxId, pendingMinterBox);
+
     // Also test confirmed origin with bigint terms & held amount persistence
     const spentMinterBox: ChainBox = {
       ...makeOrderBox(hexId("0b9"), hexId("bb09"), 1_499_990),
       spentTransactionId: hexId("bb10"),
+      spentPending: false,
       spendingHeight: 1_499_995
     };
     hist.boxesResult.set(spentMinterBox.boxId, spentMinterBox);
@@ -1201,15 +1278,16 @@ async function main(): Promise<void> {
     });
 
     await resolver1.warmForBook(confBook);
-    await resolver1.resolveOrigins([spentMinterBox.boxId], 1_500_011);
+    await resolver1.resolveOrigins([pendingMinterBox.boxId, spentMinterBox.boxId], 1_500_011);
     assertEq(resolver1.knownDisclosed(pendOrder, 1_500_011), true, "mined order disclosed cleanly");
+    assertEq(resolver1.knownOrigin(pendingMinterBox.boxId)?.txId, hexId("bb88"), "pending origin resolved in memory");
     assertEq(resolver1.knownOrigin(spentMinterBox.boxId)?.txId, hexId("bb10"), "origin resolved");
     assert(
       store.has(resolverCacheStorageKey("mainnet")),
       `persisted under key ${resolverCacheStorageKey("mainnet")} (commit ${ZC_PINNED_COMMIT})`
     );
 
-    // Rehydrate fresh resolver from same storage -> 0 historical calls needed!
+    // Rehydrate fresh resolver from same storage -> confirmed origin hydrated, pending origin NOT persisted!
     const hist2 = new MockHistoricalClient();
     const resolver2 = new ZcResolver(() => hist2, {
       network: "mainnet",
@@ -1218,6 +1296,7 @@ async function main(): Promise<void> {
     });
     assertEq(resolver2.knownScript(partyHash), partyTree, "script hydrated from storage");
     assertEq(resolver2.knownOrigin(spentMinterBox.boxId)?.txId, hexId("bb10"), "origin hydrated");
+    assertEq(resolver2.knownOrigin(pendingMinterBox.boxId), null, "pending mempool origin NOT persisted to storage");
     await resolver2.warmForBook(confBook);
     assertEq(hist2.txIdCalls.length, 0, "rehydrated resolver makes 0 tx calls");
 

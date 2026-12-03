@@ -8,6 +8,7 @@ import {
   RelayError,
   RelayOptions,
   RestClient,
+  SpentBy,
   SubscribeOptions,
   Subscription,
   SubscriptionError,
@@ -78,7 +79,7 @@ export interface HergmesRelayLike {
 }
 
 export interface ZcHergmesClientOptions {
-  /** Historical companion client for spent-box and full-transaction queries. Defaults to `ZcExplorerClient`. */
+  /** Historical companion client for full-transaction history queries (and spent-box fallback on relays < 0.4.0). Defaults to `ZcExplorerClient`. */
   readonly historicalClient?: ZcChainClient;
   /** Target Ergo network. Defaults to `getNetworkType()` (or Mainnet outside Vite). */
   readonly network?: Network;
@@ -112,7 +113,24 @@ interface ReadyWaiter {
   cleanup: () => void;
 }
 
-type HergmesBoxInput = Box<bigint | string> & { readonly inclusionHeight?: number };
+type HergmesBoxInput = Box<bigint | string> & {
+  readonly inclusionHeight?: number;
+  readonly spentBy?: SpentBy | null;
+};
+
+/**
+ * Returns `true` for Hergmes relays >= 0.4.0 (which serve spent boxes via `GET /v1/boxes/{boxId}`),
+ * `false` for older relays (< 0.4.0), and `null` when the version string cannot be parsed.
+ */
+export function supportsSpentBoxesVersion(version: string | null | undefined): boolean | null {
+  if (typeof version !== "string") return null;
+  const match = version.trim().match(/^v?(\d+)\.(\d+)(?:\.(\d+))?/i);
+  if (!match) return null;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  if (!Number.isFinite(major) || !Number.isFinite(minor)) return null;
+  return major > 0 || minor >= 4;
+}
 
 function resolveAppNetwork(): Network {
   try {
@@ -165,7 +183,8 @@ export function normalizeHergmesUrl(raw: string): string {
 }
 
 /**
- * Converts a Hergmes `ConfirmedBox`, pending `Box<bigint>`, or REST `PoolBox` into SigmaFi's `ChainBox`.
+ * Converts a Hergmes `ConfirmedBox`, pending `Box<bigint>`, REST `PoolBox`, or `BoxById`
+ * (including `spentBy` on relays >= 0.4.0) into SigmaFi's `ChainBox`.
  * Preserves `bigint` amounts without floating-point precision loss.
  */
 export function mapHergmesBox(raw: HergmesBoxInput): ChainBox {
@@ -183,6 +202,10 @@ export function mapHergmesBox(raw: HergmesBoxInput): ChainBox {
     }
   }
 
+  const spentTxId = raw.spentBy?.transactionId
+    ? String(raw.spentBy.transactionId).toLowerCase()
+    : null;
+
   return {
     boxId: String(raw.boxId).toLowerCase(),
     transactionId: String(raw.transactionId ?? "").toLowerCase(),
@@ -193,7 +216,8 @@ export function mapHergmesBox(raw: HergmesBoxInput): ChainBox {
     ergoTree: String(raw.ergoTree ?? "").toLowerCase(),
     assets,
     additionalRegisters,
-    spentTransactionId: null,
+    spentTransactionId: spentTxId,
+    ...(spentTxId ? { spentPending: raw.spentBy?.pending === true } : {}),
     spendingHeight: null
   };
 }
@@ -291,6 +315,7 @@ export class ZcHergmesClient implements ZcChainClient {
   private tip: BlockRef | null = null;
   private chainParameters: ChainParameters | null = null;
   private validatedNetwork: "mainnet" | "testnet" | null = null;
+  private relaySupportsSpentBoxes: boolean | null = null;
   private streamPhase: HergmesStreamPhase = "idle";
   private lastError: HergmesStreamError | null = null;
 
@@ -592,6 +617,7 @@ export class ZcHergmesClient implements ZcChainClient {
     const timeout = withTimeoutSignal(signal, REQUEST_TIMEOUT_MS);
     try {
       const status = await relay.rest.status({ signal: timeout.signal });
+      this.recordRelayVersion(status.version);
       const expected = expectedNetworkName(this.network);
       const relayNet = String(status.network || "").toLowerCase();
       if (relayNet !== expected) {
@@ -667,7 +693,67 @@ export class ZcHergmesClient implements ZcChainClient {
     boxIds: readonly string[],
     signal?: AbortSignal
   ): Promise<Map<string, ChainBox>> {
-    return this.historicalClient.fetchBoxesByIds(boxIds, signal);
+    const unique = Array.from(new Set(boxIds.map((id) => id.toLowerCase())));
+    const out = new Map<string, ChainBox>();
+    if (unique.length === 0) return out;
+
+    const missing: string[] = [];
+    if (this.streamPhase === "live") {
+      const liveIndex = this.getLiveSpendableIndex();
+      for (const id of unique) {
+        const hit = liveIndex.get(id);
+        if (hit) {
+          out.set(id, hit);
+        } else {
+          missing.push(id);
+        }
+      }
+    } else {
+      missing.push(...unique);
+    }
+
+    if (missing.length === 0) return out;
+
+    const relay = this.requireRelay();
+    const timeout = withTimeoutSignal(signal, REQUEST_TIMEOUT_MS);
+    const notFoundIds: string[] = [];
+    try {
+      const fetched = await mapPool(missing, ITEM_CONCURRENCY, async (id) => {
+        try {
+          const raw = await relay.rest.box(id, { signal: timeout.signal });
+          if (raw.spentBy !== undefined) {
+            this.relaySupportsSpentBoxes = true;
+          }
+          return mapHergmesBox(raw);
+        } catch (err) {
+          if (isNotFoundRelayError(err)) {
+            notFoundIds.push(id);
+            return null;
+          }
+          throw err;
+        }
+      });
+
+      for (const box of fetched) {
+        if (box) out.set(box.boxId, box);
+      }
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      throw wrapRelayFailure(err, "Hergmes box lookup failed", timeout.didTimeout());
+    } finally {
+      timeout.cleanup();
+    }
+
+    // Relays >= 0.4.0 serve spent boxes directly on `/v1/boxes/{boxId}`, so a 404 means absent.
+    // Only fall back to the historical companion when explicitly connected to a legacy relay < 0.4.0.
+    if (notFoundIds.length > 0 && this.relaySupportsSpentBoxes === false) {
+      const fallback = await this.historicalClient.fetchBoxesByIds(notFoundIds, signal);
+      for (const [id, box] of fallback) {
+        out.set(id, box);
+      }
+    }
+
+    return out;
   }
 
   async fetchTransactionsByIds(
@@ -813,6 +899,13 @@ export class ZcHergmesClient implements ZcChainClient {
 
   // ─── Internal lifecycle & state aggregation ─────────────────────────────────
 
+  private recordRelayVersion(version: string | null | undefined): void {
+    const supported = supportsSpentBoxesVersion(version);
+    if (supported !== null) {
+      this.relaySupportsSpentBoxes = supported;
+    }
+  }
+
   private ensureRelay(): HergmesRelayLike | null {
     if (!isValidHergmesUrl(this.endpoint)) return null;
     if (!this.relay) {
@@ -867,6 +960,7 @@ export class ZcHergmesClient implements ZcChainClient {
 
       if (session !== this.sessionId || this.disposed) return;
 
+      this.recordRelayVersion(status.version);
       const expected = expectedNetworkName(this.network);
       const relayNet = String(status.network || "").toLowerCase();
       if (relayNet !== expected) {
@@ -1324,6 +1418,7 @@ export class ZcHergmesClient implements ZcChainClient {
     this.tip = null;
     this.chainParameters = null;
     this.validatedNetwork = null;
+    this.relaySupportsSpentBoxes = null;
     this.pendingFillsDirty = false;
     this.spendableIndexDirty = true;
     this.liveSpendableIndex.clear();

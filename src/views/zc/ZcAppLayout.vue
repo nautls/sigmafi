@@ -797,7 +797,7 @@ const navItems = [
                     class="flex items-center justify-between gap-2 text-[10.5px]"
                   >
                     <span class="truncate text-[color:var(--sf-dim)]">
-                      History &amp; spent boxes via Explorer API
+                      Spent boxes via Hergmes · tx history via Explorer
                     </span>
                     <span
                       v-if="zc.mempoolActive && zc.streamPhase === 'live'"
