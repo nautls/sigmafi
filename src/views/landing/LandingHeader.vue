@@ -229,7 +229,7 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocumentClick)
         <theme-toggle />
 
         <router-link
-          to="/app"
+          to="/app/market"
           class="sf-btn-cobalt inline-flex h-9 items-center gap-1.5 rounded-full px-4 text-[13px] sm:px-5"
         >
           <span>Launch App</span>

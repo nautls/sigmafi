@@ -149,7 +149,7 @@ function openKya() {
 
               <div class="sf-rise sf-rise-d2 mt-7 flex flex-wrap items-center gap-3.5">
                 <router-link
-                  to="/app"
+                  to="/app/market"
                   class="sf-btn-cobalt inline-flex h-12 items-center gap-2 rounded-full px-7 text-[15px]"
                 >
                   <span>Launch App</span>
@@ -354,7 +354,7 @@ function openKya() {
 
               <div class="mt-8 flex flex-wrap items-center gap-3.5">
                 <router-link
-                  to="/app"
+                  to="/app/market"
                   class="sf-btn-cobalt inline-flex h-11 items-center gap-2 rounded-full px-6 text-[14px]"
                 >
                   <span>Launch App</span>
@@ -376,7 +376,7 @@ function openKya() {
             <h2 class="sf-serif chapter-title text-[color:var(--sf-ink)]">Bond markets</h2>
 
             <router-link
-              to="/app"
+              to="/app/market"
               class="sf-btn-outline inline-flex h-10 items-center gap-2 rounded-full px-5 text-[13.5px]"
             >
               <span>All maturities</span>
@@ -389,7 +389,7 @@ function openKya() {
               v-for="(card, idx) in marketCards"
               :key="card.market"
               v-reveal="idx * 80"
-              :to="`/app?market=${card.market}`"
+              :to="`/app/market?market=${card.market}`"
               class="sf-bento group flex flex-col justify-between rounded-[24px] p-6 sm:p-7"
               @mousemove="onCardPointerMove"
             >
@@ -495,7 +495,7 @@ function openKya() {
 
                 <div class="mt-8 flex flex-wrap items-center gap-3.5">
                   <router-link
-                    to="/app"
+                    to="/app/market"
                     class="sf-btn-cobalt inline-flex h-12 items-center gap-2 rounded-full px-7 text-[15px]"
                   >
                     <span>Launch SigmaFi App</span>

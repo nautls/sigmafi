@@ -66,6 +66,7 @@ export type SimpleSidebarSide = "lend" | "borrow" | "sell";
 export interface SimpleSidebarPrefill {
   seq: number;
   side: SimpleSidebarSide;
+  amount?: string;
   days?: number;
   cover?: number;
   aprPct?: number | null;
@@ -83,23 +84,58 @@ const props = withDefaults(
     refreshSeq: number;
     unit: ZcDurationUnit;
     prefill?: SimpleSidebarPrefill | null;
+    side?: SimpleSidebarSide;
+    tenor?: number;
+    cover?: number;
+    variant?: "sidebar" | "simple";
   }>(),
   {
-    prefill: null
+    prefill: null,
+    side: undefined,
+    tenor: undefined,
+    cover: undefined,
+    variant: "sidebar"
   }
 );
 
 const emit = defineEmits<{
   (e: "preview", payload: ExecutionPreviewPayload): void;
+  (e: "update:side", value: SimpleSidebarSide): void;
+  (e: "update:tenor", value: number): void;
+  (e: "update:cover", value: number): void;
+  (e: "sell-maturity-change", blocks: number | null): void;
 }>();
 
 const zc = useZcStore();
 const wallet = useWalletStore();
 
-const side = ref<SimpleSidebarSide>("lend");
+const side = ref<SimpleSidebarSide>(props.side ?? "lend");
 const amountText = ref<string>("");
-const tenor = ref<number>(90);
-const cover = ref<number>(DEFAULT_COVER);
+const tenor = ref<number>(props.tenor ?? 90);
+const cover = ref<number>(props.cover ?? DEFAULT_COVER);
+
+watch(
+  () => props.side,
+  (val) => {
+    if (val && val !== side.value) side.value = val;
+  }
+);
+watch(
+  () => props.tenor,
+  (val) => {
+    if (val != null && val !== tenor.value) tenor.value = val;
+  }
+);
+watch(
+  () => props.cover,
+  (val) => {
+    if (val != null && val !== cover.value) cover.value = val;
+  }
+);
+
+watch(side, (val) => emit("update:side", val));
+watch(tenor, (val) => emit("update:tenor", val));
+watch(cover, (val) => emit("update:cover", val));
 const aprIn = ref<number | null>(null);
 const sellAprIn = ref<number | null>(null);
 const selectedPosId = ref<string>("");
@@ -128,6 +164,12 @@ watch(
     const pf = props.prefill;
     if (!pf) return;
     side.value = pf.side;
+    if (pf.amount !== undefined && pf.amount !== "") {
+      const cleaned = pf.amount.replace(/[^0-9.]/g, "");
+      if (cleaned && Number.isFinite(Number(cleaned))) {
+        amountText.value = cleaned;
+      }
+    }
     if (pf.days && pf.days >= 1) {
       tenor.value = TERMS.reduce((a, b) =>
         Math.abs(b - pf.days!) < Math.abs(a - pf.days!) ? b : a
@@ -535,6 +577,13 @@ const posFace = computed(() =>
 const posRemBlocks = computed(() =>
   activePos.value ? Math.max(1, activePos.value.bond.maturity - props.height) : null
 );
+watch(
+  posRemBlocks,
+  (val) => {
+    emit("sell-maturity-change", val);
+  },
+  { immediate: true }
+);
 const posBestBidBps = computed(() =>
   activePos.value && posRemBlocks.value != null && activeCurves.value
     ? lineAt(activeCurves.value.bidLine, posRemBlocks.value)
@@ -883,8 +932,11 @@ const fullStudioRoute = computed(() => {
     </div>
 
     <!-- Header + 3-Way Intent Switcher (Lend / Borrow / Sell) -->
-    <div class="sf-panel-head relative z-10 rounded-t-[23px] rounded-tr-[7px] px-4 pt-4 pb-3.5">
-      <div class="flex items-center justify-between gap-2">
+    <div
+      class="sf-panel-head relative z-10 rounded-t-[23px] rounded-tr-[7px]"
+      :class="variant === 'simple' ? 'px-5 pt-4 pb-3.5' : 'px-4 pt-4 pb-3.5'"
+    >
+      <div v-if="variant !== 'simple'" class="flex items-center justify-between gap-2">
         <div class="flex items-center gap-2">
           <market-coin :market="market" :size="22" bare />
           <div>
@@ -905,7 +957,8 @@ const fullStudioRoute = computed(() => {
 
       <!-- 3-Way Intent Segmented Control -->
       <div
-        class="sf-seg mt-3.5 grid w-full grid-cols-3 text-[12px]"
+        class="sf-seg grid w-full grid-cols-3 text-[12.5px]"
+        :class="variant === 'simple' ? '' : 'mt-3.5'"
         role="tablist"
         aria-label="What you want to do"
       >
@@ -913,8 +966,8 @@ const fullStudioRoute = computed(() => {
           type="button"
           role="tab"
           :aria-selected="side === 'lend'"
-          class="sf-seg-btn py-1.5"
-          :class="side === 'lend' ? 'is-active tone-bid' : ''"
+          class="sf-seg-btn"
+          :class="[variant === 'simple' ? 'py-2' : 'py-1.5', side === 'lend' ? 'is-active tone-bid' : '']"
           @click="side = 'lend'"
         >
           Lend
@@ -923,8 +976,8 @@ const fullStudioRoute = computed(() => {
           type="button"
           role="tab"
           :aria-selected="side === 'borrow'"
-          class="sf-seg-btn py-1.5"
-          :class="side === 'borrow' ? 'is-active tone-ask' : ''"
+          class="sf-seg-btn"
+          :class="[variant === 'simple' ? 'py-2' : 'py-1.5', side === 'borrow' ? 'is-active tone-ask' : '']"
           @click="side = 'borrow'"
         >
           Borrow
@@ -933,8 +986,8 @@ const fullStudioRoute = computed(() => {
           type="button"
           role="tab"
           :aria-selected="side === 'sell'"
-          class="sf-seg-btn py-1.5"
-          :class="side === 'sell' ? 'is-active tone-cobalt' : ''"
+          class="sf-seg-btn"
+          :class="[variant === 'simple' ? 'py-2' : 'py-1.5', side === 'sell' ? 'is-active tone-cobalt' : '']"
           @click="side = 'sell'"
         >
           Sell
@@ -961,7 +1014,10 @@ const fullStudioRoute = computed(() => {
     </div>
 
     <!-- Main Form Body -->
-    <div class="relative z-10 space-y-3.5 px-4 py-4">
+    <div
+      class="relative z-10 space-y-3.5"
+      :class="variant === 'simple' ? 'px-5 py-[18px]' : 'px-4 py-4'"
+    >
       <!-- LEND & BORROW INPUTS -->
       <template v-if="side !== 'sell'">
         <div>
@@ -993,7 +1049,8 @@ const fullStudioRoute = computed(() => {
           </div>
 
           <div
-            class="sf-input-well flex items-center gap-2 rounded-2xl px-3.5 py-2.5"
+            class="sf-input-well flex items-center gap-2 rounded-2xl"
+            :class="variant === 'simple' ? 'px-4 py-3' : 'px-3.5 py-2.5'"
             :data-tone="dockTone"
           >
             <input
@@ -1003,13 +1060,14 @@ const fullStudioRoute = computed(() => {
               autocomplete="off"
               placeholder="0"
               :aria-label="side === 'lend' ? 'Amount to lend' : 'Amount to borrow'"
-              class="sf-mono w-full min-w-0 bg-transparent text-[22px] font-semibold tracking-tight text-[color:var(--sf-ink)] placeholder-[color:var(--sf-dim)] outline-none"
+              class="sf-mono w-full min-w-0 bg-transparent font-semibold tracking-tight text-[color:var(--sf-ink)] placeholder-[color:var(--sf-dim)] outline-none"
+              :class="variant === 'simple' ? 'text-[34px] leading-none tracking-[-0.04em]' : 'text-[22px]'"
               @input="handleAmountInput"
             />
             <span
-              class="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[color:var(--sf-line)] bg-[color:var(--sf-card)] px-2 py-1 text-[12px] font-semibold text-[color:var(--sf-ink)]"
+              class="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[color:var(--sf-line-strong)] bg-[color:var(--sf-card)] px-2.5 py-1.5 text-[12.5px] font-semibold text-[color:var(--sf-ink)] shadow-sm"
             >
-              <market-coin :market="market" :size="16" bare />
+              <market-coin :market="market" :size="17" bare />
               <span>{{ market }}</span>
             </span>
           </div>
@@ -1157,9 +1215,11 @@ const fullStudioRoute = computed(() => {
       <!-- LIVE OUTPUT READOUT STAGE -->
       <div
         v-if="side !== 'sell' || activePos"
-        class="relative overflow-hidden rounded-2xl border border-[color:var(--sf-line)] bg-[color:var(--sf-well-inset)] p-3.5"
+        class="sidebar-out relative overflow-hidden rounded-2xl border p-3.5"
+        :data-tone="dockTone"
         aria-live="polite"
       >
+        <div class="sidebar-out-glow" aria-hidden="true" />
         <!-- LEND READOUT -->
         <template v-if="side === 'lend'">
           <div class="flex items-center justify-between gap-2">
@@ -1590,6 +1650,86 @@ const fullStudioRoute = computed(() => {
     rgba(var(--sf-ask-rgb), 0.24),
     transparent 74%
   );
+}
+
+.sidebar-out {
+  isolation: isolate;
+  background: var(--sf-well-inset);
+  border-color: var(--sf-line-strong);
+  box-shadow: var(--sf-well-shadow);
+  transition:
+    border-color 0.28s var(--sf-ease),
+    background-color 0.28s var(--sf-ease);
+}
+
+.sidebar-out[data-tone="bid"] {
+  border-color: rgba(var(--sf-bid-rgb), 0.28);
+}
+
+.sidebar-out[data-tone="ask"] {
+  border-color: rgba(var(--sf-ask-rgb), 0.28);
+}
+
+.sidebar-out[data-tone="cobalt"] {
+  border-color: rgba(var(--sf-cobalt-rgb), 0.28);
+}
+
+.sidebar-out > *:not(.sidebar-out-glow) {
+  position: relative;
+  z-index: 1;
+}
+
+.sidebar-out-glow {
+  position: absolute;
+  top: -78px;
+  right: -54px;
+  width: 196px;
+  height: 196px;
+  border-radius: 9999px;
+  pointer-events: none;
+  z-index: 0;
+  filter: blur(22px);
+  opacity: 0.75;
+  background: radial-gradient(
+    circle,
+    rgba(var(--sf-cobalt-rgb), 0.2),
+    transparent 70%
+  );
+  animation: sfOutDrift 14s ease-in-out infinite alternate;
+}
+
+.sidebar-out[data-tone="bid"] .sidebar-out-glow {
+  background: radial-gradient(
+    circle,
+    rgba(var(--sf-bid-rgb), 0.2),
+    transparent 70%
+  );
+}
+
+.sidebar-out[data-tone="ask"] .sidebar-out-glow {
+  background: radial-gradient(
+    circle,
+    rgba(var(--sf-ask-rgb), 0.22),
+    transparent 70%
+  );
+}
+
+@keyframes sfOutDrift {
+  0% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(-28px, 14px, 0) scale(1.1);
+  }
+  100% {
+    transform: translate3d(-8px, 28px, 0) scale(0.95);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sidebar-out-glow {
+    animation: none !important;
+  }
 }
 
 .sidebar-range {
