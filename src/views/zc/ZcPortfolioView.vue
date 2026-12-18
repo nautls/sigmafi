@@ -7,7 +7,7 @@ import {
   RefreshCwIcon,
   ZapIcon
 } from "@zhuowenli/vue-feather-icons";
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import CoverMeter from "./components/CoverMeter.vue";
 import ExecutionPreviewModal, { ExecutionPreviewPayload } from "./components/ExecutionPreviewModal.vue";
@@ -52,15 +52,22 @@ import {
 } from "@/utils/zcMath";
 import LithosPositionsPanel from "@/views/lithos/components/LithosPositionsPanel.vue";
 
+const PortfolioForwardsPanel = defineAsyncComponent(
+  () => import("./components/PortfolioForwardsPanel.vue")
+);
+
 const zc = useZcStore();
 const lithos = useLithosStore();
 const wallet = useWalletStore();
 const route = useRoute();
 
-type PortfolioTab = "lend" | "borrow" | "open" | "wraps" | "lithos";
+type PortfolioTab = "lend" | "borrow" | "open" | "wraps" | "lithos" | "forwards";
 
 function parseTabQuery(raw: unknown): PortfolioTab | null {
-  if (raw === "lend" || raw === "borrow" || raw === "open" || raw === "wraps" || raw === "lithos") {
+  if (
+    raw === "lend" || raw === "borrow" || raw === "open" ||
+    raw === "wraps" || raw === "lithos" || raw === "forwards"
+  ) {
     return raw;
   }
   return null;
@@ -555,10 +562,10 @@ function previewUnwrap(w: ZcPortfolioWrap) {
         <zap-icon class="h-6 w-6" />
       </div>
       <h2 class="sf-display mt-3.5 text-[20px] font-bold text-[color:var(--sf-ink)]">
-        Connect Nautilus to load your ZC portfolio
+        Connect Nautilus to load your portfolio
       </h2>
       <p class="mt-1.5 max-w-md text-[13px] text-[color:var(--sf-muted)]">
-        Inspect live bond claims, collateralized loans, health gauges, open rolling offers, and custody wraps directly from your Ergo wallet.
+        View your bond claims, loans, open orders, and Lithos positions directly from your Ergo wallet.
       </p>
       <div class="mt-5 flex flex-wrap items-center justify-center gap-2.5">
         <button
@@ -782,7 +789,7 @@ function previewUnwrap(w: ZcPortfolioWrap) {
       <section class="sf-terminal-plate overflow-hidden rounded-[20px]">
         <!-- Tab Bar -->
         <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[color:var(--sf-line)] px-4 py-2.5">
-          <div class="sf-seg" role="tablist" aria-label="Portfolio sections">
+          <div class="sf-seg flex-wrap" role="tablist" aria-label="Portfolio sections">
             <button
               type="button"
               class="sf-seg-btn !h-7 !px-3 !text-[12px]"
@@ -834,6 +841,14 @@ function previewUnwrap(w: ZcPortfolioWrap) {
               >
                 {{ lithos.claimableCount }}
               </span>
+            </button>
+            <button
+              type="button"
+              class="sf-seg-btn !h-7 !px-3 !text-[12px]"
+              :class="activeTab === 'forwards' ? 'is-active tone-cobalt' : ''"
+              @click="selectTab('forwards')"
+            >
+              Difficulty Forwards
             </button>
           </div>
 
@@ -1757,7 +1772,7 @@ function previewUnwrap(w: ZcPortfolioWrap) {
         </div>
 
         <!-- TAB 5: LITHOS COLLATERAL & COINBASES -->
-        <div v-else class="p-4">
+        <div v-else-if="activeTab === 'lithos'" class="p-4">
           <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
             <span class="sf-mono text-[10.5px] font-semibold uppercase tracking-[0.09em] text-[color:var(--sf-muted)]">
               Lithos Collateral Positions &amp; EIP-27 Coinbases
@@ -1772,6 +1787,10 @@ function previewUnwrap(w: ZcPortfolioWrap) {
           </div>
           <lithos-positions-panel />
         </div>
+        <portfolio-forwards-panel
+          v-else-if="activeTab === 'forwards'"
+          :show-blocks="unit === 'blocks'"
+        />
       </section>
     </template>
 

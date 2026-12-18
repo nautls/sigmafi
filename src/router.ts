@@ -26,6 +26,11 @@ const routes: RouteRecordRaw[] = [
       { path: "offer/:id?", name: "zc-offer", component: ZcOfferView },
       { path: "auctions", name: "zc-auctions", component: ZcAuctionsView },
       { path: "lithos", name: "zc-lithos", component: LithosMarketView },
+      {
+        path: "lithos/forwards",
+        name: "zc-lithos-forwards",
+        component: () => import("./views/lithos/LithosForwardsView.vue")
+      },
       { path: "portfolio", name: "zc-portfolio", component: ZcPortfolioView }
     ]
   },

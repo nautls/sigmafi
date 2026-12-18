@@ -364,6 +364,7 @@ const chainTooltip = computed(() => {
 });
 
 const isSingleScreen = computed(() => route.name === "zc-market" || route.name === "zc-studio");
+const isLithos = computed(() => route.name === "zc-lithos" || route.name === "zc-lithos-forwards");
 
 const navItems = [
   { to: "/app", label: "Yield Curve", name: "zc-market" },
@@ -372,6 +373,10 @@ const navItems = [
   { to: "/app/auctions", label: "Auctions", name: "zc-auctions" },
   { to: "/app/lithos", label: "Lithos", name: "zc-lithos" },
   { to: "/app/portfolio", label: "Portfolio", name: "zc-portfolio" }
+];
+const lithosNavItems = [
+  { name: "zc-lithos", label: "Collateral Market" },
+  { name: "zc-lithos-forwards", label: "Difficulty Forwards" }
 ];
 </script>
 
@@ -440,7 +445,7 @@ const navItems = [
               :to="item.to"
               class="nav-pill inline-flex h-8 items-center gap-1.5 rounded-full px-2.5 text-[12.5px] font-medium whitespace-nowrap transition-all"
               :class="
-                route.name === item.name
+                (item.name === 'zc-lithos' ? isLithos : route.name === item.name)
                   ? 'is-active text-[color:var(--sf-ink)]'
                   : 'text-[color:var(--sf-muted)] hover:bg-[color:var(--sf-well-soft)] hover:text-[color:var(--sf-ink)]'
               "
@@ -888,7 +893,7 @@ const navItems = [
           :to="item.to"
           class="inline-flex h-7 items-center gap-1.5 rounded-full px-3 text-[12px] font-medium whitespace-nowrap"
           :class="
-            route.name === item.name
+            (item.name === 'zc-lithos' ? isLithos : route.name === item.name)
               ? 'bg-[color:var(--sf-seg-active)] text-[color:var(--sf-ink)] shadow-sm'
               : 'text-[color:var(--sf-muted)]'
           "
@@ -920,6 +925,29 @@ const navItems = [
       class="relative z-10 mx-auto flex w-full max-w-[1680px] flex-1 flex-col px-3 pt-2.5 pb-3 sm:px-4"
       :class="isSingleScreen ? 'ratebook-main-lock' : 'py-5'"
     >
+      <nav
+        v-if="route.name === 'zc-lithos'"
+        class="mx-auto mb-3.5 flex w-full max-w-[1440px] flex-wrap items-center justify-between gap-2"
+        aria-label="Lithos markets"
+      >
+        <div class="sf-seg inline-flex items-center rounded-[12px] p-[3px]">
+          <router-link
+            v-for="item in lithosNavItems"
+            :key="item.name"
+            :to="{ name: item.name }"
+            class="sf-seg-btn rounded-[9px] px-3.5 py-1.5 text-[12.5px] font-semibold"
+            :class="route.name === item.name ? 'is-active tone-cobalt' : ''"
+          >
+            <span>{{ item.label }}</span>
+            <span
+              v-if="item.name === 'zc-lithos' && lithos.claimableCount > 0"
+              class="sf-mono rounded-[5px] bg-[color:var(--sf-bid-soft)] px-1.5 py-[1px] text-[10px] font-bold text-[color:var(--sf-bid)]"
+            >
+              {{ lithos.claimableCount }}
+            </span>
+          </router-link>
+        </div>
+      </nav>
       <router-view />
     </main>
 
@@ -928,7 +956,7 @@ const navItems = [
       <zc-kya-modal
         v-if="kyaOpen"
         :can-dismiss="ui.isKYAAccepted.value"
-        :section="route.name === 'zc-lithos' ? 'lithos' : 'sigmafi'"
+        :section="isLithos ? 'lithos' : 'sigmafi'"
         @close="kyaOpen = false"
       />
     </transition>
