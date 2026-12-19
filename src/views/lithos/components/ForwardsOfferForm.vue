@@ -9,6 +9,7 @@ import {
 } from "@zhuowenli/vue-feather-icons";
 import { computed, onUnmounted, ref, watch } from "vue";
 import {
+  difficultyMove,
   epochEnd,
   epochStart,
   estimateHeightDate,
@@ -16,6 +17,7 @@ import {
   formatAmountSigned,
   formatDifficulty,
   formatInteger,
+  formatMove,
   formatShortDate,
   formatSpanBlocks,
   formatWindow,
@@ -59,13 +61,15 @@ const emit = defineEmits<{
   review: [action: Extract<ForwardAction, { kind: "create" }>];
   window: [value: ForwardWindow];
   strike: [value: bigint | null];
+  side: [long: boolean];
 }>();
 const wallet = useWalletStore();
 const long = ref(true);
+watch(long, (value) => emit("side", value), { immediate: true });
 const preset = ref<(typeof STANDARD_WINDOWS)[number] | "custom">(16);
 const start = ref(0);
 const customLength = ref(16);
-const customExpiry = ref<number>();
+const customExpiry = ref<number | "">();
 const marginInput = ref("200");
 const strikeField = ref<HTMLInputElement>();
 const strikeInput = ref("");
@@ -137,9 +141,29 @@ const terms = computed<ForwardTerms>(() => ({
   strike: strike.value ?? 0n
 }));
 const cutoff = computed(() => lastFillHeight(Number(start.value)));
-const expiry = computed(
-  () => customExpiry.value ?? Math.min(cutoff.value, (props.height ?? 0) + EPOCH_LENGTH + 1)
+const expiry = computed(() =>
+  typeof customExpiry.value === "number" && Number.isFinite(customExpiry.value)
+    ? customExpiry.value
+    : Math.min(cutoff.value, (props.height ?? 0) + EPOCH_LENGTH + 1)
 );
+const strikeVsNow = computed(() =>
+  strike.value && props.referenceDifficulty
+    ? difficultyMove(strike.value, props.referenceDifficulty)
+    : null
+);
+const strikeWarning = computed(() => {
+  if (strikeVsNow.value === null) return "";
+  const adverse = long.value ? strikeVsNow.value : -strikeVsNow.value;
+  if (adverse < 0.1) return "";
+  const moveLabel = formatMove(strikeVsNow.value, 1);
+  return adverse >= 0.2
+    ? `Strike is ${moveLabel} vs current difficulty — ${
+        long.value ? "Long" : "Short"
+      } starts at max loss at current difficulty.`
+    : `Strike is ${moveLabel} vs current difficulty — ${
+        long.value ? "Long" : "Short"
+      } starts ${Math.round(adverse * 100)}% out of the money before fees.`;
+});
 const error = computed(() => {
   if (!props.height) return "";
   if (length.value < 1 || length.value > MAX_WINDOW || !Number.isInteger(length.value))
@@ -317,7 +341,10 @@ defineExpose({
 
     <div class="field-pair">
       <div>
-        <label for="df-strike-input">Strike difficulty</label>
+        <div class="field-title">
+          <label for="df-strike-input">Strike difficulty</label>
+          <span v-if="strikeVsNow !== null" class="label-sm">{{ formatMove(strikeVsNow, 1) }}</span>
+        </div>
         <div class="well">
           <input
             id="df-strike-input"
@@ -423,22 +450,25 @@ defineExpose({
       </button>
     </details>
     <div v-if="height && error" class="error" role="alert">{{ error }}</div>
-    <details v-else-if="example !== null" class="preview">
-      <summary>
-        <span>If the average is 5% above strike</span>
-        <span :style="{ color: example >= 0 ? 'var(--sf-bid)' : 'var(--sf-ask)' }"
-          >{{ formatAmountSigned(example) }} LIT <chevron-down-icon size="14"
-        /></span>
-      </summary>
-      <forward-payout-preview
-        :terms="terms"
-        :long="long"
-        :reference-difficulty="referenceDifficulty"
-        :initial-move="5"
-        :show-scenarios="false"
-        compact
-      />
-    </details>
+    <template v-else>
+      <div v-if="strikeWarning" class="warning" role="status">{{ strikeWarning }}</div>
+      <details v-if="example !== null" class="preview">
+        <summary>
+          <span>If the average is 5% above strike</span>
+          <span :style="{ color: example >= 0 ? 'var(--sf-bid)' : 'var(--sf-ask)' }"
+            >{{ formatAmountSigned(example) }} LIT <chevron-down-icon size="14"
+          /></span>
+        </summary>
+        <forward-payout-preview
+          :terms="terms"
+          :long="long"
+          :reference-difficulty="referenceDifficulty"
+          :initial-move="5"
+          :show-scenarios="false"
+          compact
+        />
+      </details>
+    </template>
     <div class="total">
       <div class="field-title">
         <span>Total to lock</span
@@ -774,9 +804,17 @@ input[type="number"] {
 }
 .well:hover,
 .well:focus-within,
+input[type="number"]:hover,
+input[type="number"]:focus,
 input[type="number"]:focus-visible {
   border-color: var(--sf-line-cobalt);
   box-shadow: 0 0 0 3px var(--sf-cobalt-soft);
+}
+input:focus,
+input:focus-visible,
+select:focus,
+select:focus-visible {
+  outline: none;
 }
 input,
 select {
@@ -895,6 +933,15 @@ details[open] summary svg {
 .error {
   font-size: 12px;
   color: var(--sf-danger);
+}
+.warning {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--sf-warn);
+  background: color-mix(in srgb, var(--sf-warn) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--sf-warn) 35%, transparent);
+  border-radius: 10px;
+  padding: 8px 10px;
 }
 @media (max-width: 980px) {
   .offer-form {

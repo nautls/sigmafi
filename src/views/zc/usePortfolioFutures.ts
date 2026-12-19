@@ -1,5 +1,5 @@
 import { Network } from "@fleet-sdk/core";
-import { computed } from "vue";
+import { computed, ref, watch } from "vue";
 import { forwardSignerTrees } from "@/services/lithos/forwardWallet";
 import {
   epochOf,
@@ -15,7 +15,11 @@ import { useForwardsMarket } from "@/views/lithos/useForwardsMarket";
 export function usePortfolioFutures() {
   const mainnet = getNetworkType() === Network.Mainnet;
   const wallet = useWalletStore();
-  const market = useForwardsMarket(() => mainnet && wallet.connected);
+  const trackAccumulator = ref(false);
+  const market = useForwardsMarket(() => mainnet && wallet.connected, {
+    projectNext: false,
+    trackAccumulator
+  });
   const { positions, positionLive, offers, offerLive, height, accumulator } = market;
   const owned = computed(() => forwardSignerTrees(wallet.allAddresses));
   const currentEpoch = computed(() => (height.value === undefined ? null : epochOf(height.value)));
@@ -42,6 +46,15 @@ export function usePortfolioFutures() {
         : null;
       return [{ position, side, net, pending, ...progress }];
     })
+  );
+
+  // Only subscribe to the accumulator once the wallet actually holds a forward position.
+  watch(
+    () => myPositions.value.length > 0,
+    (hasPositions) => {
+      trackAccumulator.value = hasPositions;
+    },
+    { immediate: true }
   );
 
   const myOffers = computed(() =>

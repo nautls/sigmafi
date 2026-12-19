@@ -106,6 +106,8 @@ export function fillIssue(offer: ForwardOffer, height: number): string | undefin
   if (height + 1 > offer.expiry || height + 1 > lastFillHeight(offer.terms.start))
     return "Offer expired.";
   if (offer.lit < sideLit(offer.terms)) return "The maker’s offer is underfunded.";
+  if (offer.box.assets.some(({ tokenId }) => tokenId !== LITHOS_LIT_TOKEN_ID))
+    return "Offer contains unexpected tokens.";
   const issue = tradeTermsIssue(offer.terms);
   if (issue) return issue;
   if (!hasLead(offer.terms.start, epochOf(height)))
@@ -151,8 +153,18 @@ function readTerms(regs: ChainBox["additionalRegisters"]): ForwardTerms | undefi
 }
 
 function bytesToPubKeyTree(register: string | undefined): string | undefined {
-  if (register?.startsWith("08cd") && isValidCompressedPubKeyHex(register.slice(4)))
-    return `00${register}`;
+  const clean = register?.trim().toLowerCase();
+  if (clean?.startsWith("08cd") && isValidCompressedPubKeyHex(clean.slice(4)))
+    return `00${clean}`;
+}
+
+function readSigmaPropTree(register: string | undefined): string | undefined {
+  const p2pk = bytesToPubKeyTree(register);
+  if (p2pk) return p2pk;
+  const clean = register?.trim().toLowerCase();
+  if (clean && clean.length >= 4 && clean.length % 2 === 0 && /^08[0-9a-f]+$/.test(clean)) {
+    return `00${clean}`;
+  }
 }
 
 export function readForwardOffer(box: ChainBox): ForwardOffer | null {
@@ -181,13 +193,13 @@ export function readForwardOffer(box: ChainBox): ForwardOffer | null {
 }
 
 export function readForwardPosition(box: ChainBox): ForwardPosition | null {
-  if (box.ergoTree !== DF_TREES.position || box.value < POSITION_ERG || box.assets.length !== 1)
+  if (box.ergoTree !== DF_TREES.position || box.value < POSITION_ERG || box.assets.length === 0)
     return null;
   try {
     const [asset] = box.assets;
     const terms = readTerms(box.additionalRegisters);
-    const longTree = bytesToPubKeyTree(box.additionalRegisters.R4);
-    const shortTree = bytesToPubKeyTree(box.additionalRegisters.R5);
+    const longTree = readSigmaPropTree(box.additionalRegisters.R4);
+    const shortTree = readSigmaPropTree(box.additionalRegisters.R5);
     if (
       !terms ||
       !longTree ||
@@ -324,14 +336,20 @@ export function forwardPositionProgress(
 ) {
   const mark = accumulator && !pending ? forwardWindowMark(accumulator, terms) : null;
   const move =
-    mark?.average == null ? null : Number(mark.average - terms.strike) / Number(terms.strike);
+    mark?.average == null
+      ? null
+      : Number(((mark.average - terms.strike) * 1_000_000_000n) / terms.strike) / 1e9;
+  const upcoming =
+    currentEpoch !== null
+      ? currentEpoch < terms.start
+      : accumulator !== null && accumulator.lastEpoch < terms.start;
   const status = pending
     ? "Pending"
     : mark?.refund
       ? "Awaiting refund"
       : mark?.count === terms.length
         ? "Awaiting settlement"
-        : currentEpoch !== null && currentEpoch < terms.start
+        : upcoming
           ? "Upcoming"
           : "Recording";
   return { mark, move, status };

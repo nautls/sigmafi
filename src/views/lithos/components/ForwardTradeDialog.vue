@@ -8,11 +8,13 @@ import {
 } from "@zhuowenli/vue-feather-icons";
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
 import {
+  difficultyMove,
   epochEnd,
   epochStart,
   estimateHeightDate,
   formatDifficulty,
   formatInteger,
+  formatMove,
   formatShortDate,
   formatWindow,
   perPercentLit,
@@ -21,6 +23,7 @@ import {
 import type { useForwardsMarket } from "../useForwardsMarket";
 import ForwardPayoutPreview from "./ForwardPayoutPreview.vue";
 import { DISABLE_LITHOS_TX_SIGNING } from "@/constants";
+import { formatLithosError } from "@/services/lithos/executor";
 import {
   assertSignedForwardMatches,
   buildForwardTransaction,
@@ -37,6 +40,7 @@ import {
   TX_FEE,
   windowEnd
 } from "@/services/lithos/forwards";
+import { withTimeoutSignal } from "@/services/zc/chainClient";
 import { useWalletStore } from "@/stories";
 import { getNetworkType } from "@/utils";
 
@@ -100,6 +104,28 @@ const windowDates = computed(() => {
   return `${formatShortDate(s)} → ${formatShortDate(e)}`;
 });
 
+const strikeVsNow = computed(() =>
+  reviewTerms.value && currentDifficulty.value
+    ? difficultyMove(reviewTerms.value.strike, currentDifficulty.value)
+    : null
+);
+
+const offMarketWarning = computed(() => {
+  if (!action.value || action.value.kind === "cancel" || strikeVsNow.value === null) return "";
+  // Long starts underwater when strike > spot; Short starts underwater when strike < spot.
+  const adverse = reviewSide.value ? strikeVsNow.value : -strikeVsNow.value;
+  if (adverse < 0.1) return "";
+  const moveLabel = formatMove(strikeVsNow.value, 1);
+  if (adverse >= 0.2) {
+    return `Strike is ${moveLabel} vs current difficulty. At current difficulty, this ${
+      reviewSide.value ? "Long" : "Short"
+    } position starts at maximum loss (100% of margin). Double-check the strike before signing.`;
+  }
+  return `Strike is ${moveLabel} vs current difficulty. This ${
+    reviewSide.value ? "Long" : "Short"
+  } position starts ${Math.round(adverse * 100)}% out of the money before fees.`;
+});
+
 async function open(next: ForwardAction) {
   if (busy.value || (next.kind !== "fill" && !tradeReady.value)) return;
   action.value = next;
@@ -120,8 +146,12 @@ async function confirm() {
   busy.value = true;
   txError.value = "";
   try {
-    const change = await wallet.getChangeAddress();
-    const funding = await wallet.getBoxes(!wallet.liveOverlayActive);
+    const [change, used, unused, funding] = await Promise.all([
+      wallet.getChangeAddress(),
+      wallet.getUsedAddresses(),
+      wallet.getUnusedAddresses(),
+      wallet.getBoxes(!wallet.liveOverlayActive)
+    ]);
     const validate = () => {
       const tip = active.tip;
       if (
@@ -155,7 +185,7 @@ async function confirm() {
       return tip.height;
     };
     const tipHeight = validate();
-    const trees = forwardSignerTrees([change, ...wallet.allAddresses]);
+    const trees = forwardSignerTrees([change, ...used, ...unused]);
     const built = buildForwardTransaction(
       selected,
       tipHeight,
@@ -167,18 +197,24 @@ async function confirm() {
     const signed = await wallet.signTx(built.unsigned, { signers: built.signers });
     assertSignedForwardMatches(signed, built.id);
     validate();
-    const checked = await active.rest.submitTransaction(signed, {
-      broadcast: false,
-      signal: AbortSignal.timeout(20_000)
-    });
-    if (checked.transactionId !== built.id)
+    const dryRunTimeout = withTimeoutSignal(undefined, 20_000);
+    let checked: Awaited<ReturnType<typeof active.rest.submitTransaction>>;
+    try {
+      checked = await active.rest.submitTransaction(signed, {
+        broadcast: false,
+        signal: dryRunTimeout.signal
+      });
+    } finally {
+      dryRunTimeout.cleanup();
+    }
+    if (checked.transactionId.toLowerCase() !== built.id.toLowerCase())
       throw new Error("Hergmes returned a different transaction ID.");
     validate();
     const txId = await wallet.submitTx(signed);
     isOpen.value = false;
     emit("submitted", txId, selected.kind);
   } catch (error) {
-    txError.value = error instanceof Error ? error.message : String(error);
+    txError.value = formatLithosError(error);
   } finally {
     busy.value = false;
   }
@@ -309,8 +345,21 @@ defineExpose({ open, busy });
                   <div class="sf-serif mt-1 text-[24px] font-semibold leading-none text-[color:var(--sf-cobalt)]">
                     {{ formatDifficulty(reviewTerms.strike, 4) }}
                   </div>
-                  <div class="sf-mono text-[11px] text-[color:var(--sf-muted)]">{{ formatInteger(reviewTerms.strike) }}</div>
+                  <div class="sf-mono text-[11px] text-[color:var(--sf-muted)]">
+                    {{ formatInteger(reviewTerms.strike)
+                    }}<span v-if="strikeVsNow !== null"> · {{ formatMove(strikeVsNow, 1) }} vs now</span>
+                  </div>
                 </div>
+              </div>
+
+              <!-- Off-market strike warning -->
+              <div
+                v-if="offMarketWarning"
+                class="flex items-start gap-2.5 rounded-2xl border border-amber-500/45 bg-amber-500/10 p-3 text-amber-700 dark:text-amber-300"
+                role="alert"
+              >
+                <alert-triangle-icon class="mt-0.5 h-4 w-4 shrink-0" />
+                <p class="text-[12px] leading-relaxed">{{ offMarketWarning }}</p>
               </div>
 
               <!-- Key Terms Grid -->

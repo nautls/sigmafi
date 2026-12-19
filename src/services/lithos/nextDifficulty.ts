@@ -99,7 +99,7 @@ export async function readEpochEnds(endpoint: string, epoch: number, signal: Abo
   });
   if (!response.ok) throw new Error("Epoch history unavailable");
   const { data, errors } = await response.json();
-  if (errors?.length || data?.state?.network !== "mainnet")
+  if (errors?.length || String(data?.state?.network ?? "").trim().toLowerCase() !== "mainnet")
     throw new Error("Invalid epoch history");
   return heights.map((height, i): DifficultyHeader => {
     const header = data[`e${i}`]?.[0];

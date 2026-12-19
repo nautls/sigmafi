@@ -105,6 +105,9 @@ const resolvedMarks = computed<PayoutMarker[]>(() => {
   return out;
 });
 
+const inRangeMarks = computed(() => resolvedMarks.value.filter((m) => Math.abs(m.move) <= SPAN));
+const offRangeMarks = computed(() => resolvedMarks.value.filter((m) => Math.abs(m.move) > SPAN));
+
 const chart = computed(() => {
   const cap = stake.value;
   if (cap <= 0n) return null;
@@ -310,7 +313,7 @@ function markerColor(tone: PayoutMarker["tone"]) {
 
         <!-- Reference Markers (e.g. 'now') -->
         <g
-          v-for="(mk, idx) in resolvedMarks.filter((m) => Math.abs(m.move) <= SPAN)"
+          v-for="(mk, idx) in inRangeMarks"
           :key="`${mk.label}-${idx}`"
         >
           <line
@@ -333,6 +336,28 @@ function markerColor(tone: PayoutMarker["tone"]) {
             class="sf-mono"
           >
             {{ mk.label }}
+          </text>
+        </g>
+
+        <!-- Off-range Reference Markers pinned to chart edge -->
+        <g
+          v-for="(mk, idx) in offRangeMarks"
+          :key="`off-${mk.label}-${idx}`"
+        >
+          <text
+            :x="mk.move < 0 ? PAD.l + 4 : SVG_W - PAD.r - 4"
+            :y="PAD.t + 10 + (inRangeMarks.length + idx) * 12"
+            :text-anchor="mk.move < 0 ? 'start' : 'end'"
+            :fill="markerColor(mk.tone)"
+            font-size="9.5"
+            font-weight="600"
+            class="sf-mono"
+          >
+            {{
+              mk.move < 0
+                ? `← ${mk.label} (${formatMove(mk.move, 0)})`
+                : `${mk.label} (${formatMove(mk.move, 0)}) →`
+            }}
           </text>
         </g>
 

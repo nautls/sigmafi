@@ -1,7 +1,7 @@
 import type { Amount, Box, SignedTransaction } from "@fleet-sdk/common";
 import { ErgoAddress, ErgoBox, Network, OutputBuilder, TransactionBuilder } from "@fleet-sdk/core";
 import { blake2b256, hex } from "@fleet-sdk/crypto";
-import { SBool, SInt, SLong, SPair, serializeTransaction } from "@fleet-sdk/serializer";
+import { SBool, serializeTransaction, SInt, SLong, SPair } from "@fleet-sdk/serializer";
 import type { ChainBox } from "../zc/boxes";
 import { minBoxValue } from "../zc/boxes";
 import { extractP2pkPubKeyHex } from "./codec";
@@ -72,7 +72,7 @@ export function buildForwardTransaction(
       if (issue) throw new Error(issue);
       if (ownedTrees.has(offer.makerTree)) throw new Error("Choose an offer from another wallet.");
       const { terms } = offer;
-      const makerKey = offer.box.additionalRegisters.R4;
+      const makerKey = offer.box.additionalRegisters.R4?.toLowerCase();
       builder.to(
         new OutputBuilder(POSITION_ERG, DF_TREES.position)
           .addTokens({ tokenId: LITHOS_LIT_TOKEN_ID, amount: 2n * sideLit(terms) })

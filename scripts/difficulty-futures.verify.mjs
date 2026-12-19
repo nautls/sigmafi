@@ -10,6 +10,7 @@ try {
     EPOCH_LENGTH,
     epochOf,
     fillIssue,
+    forwardPositionProgress,
     lastFillHeight,
     LIT_UNIT,
     marketHistory,
@@ -22,6 +23,7 @@ try {
     standardStarts,
     trailingDifficultyAverages
   } = await vite.ssrLoadModule("/src/services/lithos/forwards.ts");
+  const { difficultyMove } = await vite.ssrLoadModule("/src/views/lithos/forwardFormat.ts");
   const { estimateNextDifficulty } = await vite.ssrLoadModule(
     "/src/services/lithos/nextDifficulty.ts"
   );
@@ -143,7 +145,57 @@ try {
     const next = { ...terms, start: epochOf(h) + 1 };
     assert.ok(createIssue(next, offer.expiry, h));
     assert.ok(fillIssue({ ...offer, terms: next }, h));
+
+    // Security regression checks:
+    // 1. Offers carrying extra non-LIT tokens are rejected on fill (while remaining readable for cancel).
+    const spamOffer = {
+      ...offer,
+      box: {
+        ...offer.box,
+        assets: [...offer.box.assets, { tokenId: "11".repeat(32), amount: 1n }]
+      }
+    };
+    assert.ok(readForwardOffer(spamOffer.box));
+    assert.equal(fillIssue(spamOffer, h), "Offer contains unexpected tokens.");
+
+    // 2. Live positions with an extra dust token or non-P2PK counterparty SigmaProp stay visible.
+    const extraTokenPos = readForwardPosition({
+      ...filled,
+      assets: [...filled.assets, { tokenId: "22".repeat(32), amount: 1n }]
+    });
+    assert.ok(extraTokenPos);
+    assert.equal(extraTokenPos.longTree, makerLong ? maker : taker);
+    const nonP2pkPos = readForwardPosition({
+      ...filled,
+      additionalRegisters: {
+        ...filled.additionalRegisters,
+        [makerLong ? "R5" : "R4"]: "0801"
+      }
+    });
+    assert.ok(nonP2pkPos);
+    assert.equal(makerLong ? nonP2pkPos.longTree : nonP2pkPos.shortTree, maker);
   }
+
+  // Exact +20% / -20% move precision for strike ladder binning.
+  assert.equal(difficultyMove(120n, 100n), 0.2);
+  assert.equal(difficultyMove(80n, 100n), -0.2);
+
+  // Upcoming status when tip height hasn't arrived yet but accumulator precedes window start.
+  const accOnly = {
+    box: /** @type {any} */ ({}),
+    lastEpoch: 100,
+    lit: 0n,
+    ring: Array.from({ length: 128 }, () => 1n)
+  };
+  assert.equal(
+    forwardPositionProgress(
+      { strike: 100n, notional: 500n, start: 105, length: 4 },
+      accOnly,
+      null,
+      false
+    ).status,
+    "Upcoming"
+  );
 
   const acc = { lastEpoch: 127, ring: Array.from({ length: 128 }, (_, i) => BigInt(i + 1)) };
   const history = marketHistory(acc, 128, 129n);

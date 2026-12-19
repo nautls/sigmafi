@@ -59,6 +59,7 @@ const ready = computed(
 );
 const windowTerms = ref<ForwardWindow>({ start: 0, length: 16 });
 const strike = ref<bigint | null>(null);
+const sideLong = ref(true);
 const history = computed(() =>
   marketHistory(accumulator.value, currentEpoch.value, currentDifficulty.value)
 );
@@ -161,6 +162,8 @@ function trackSpotlight(event: PointerEvent) {
           :history="history"
           :averages="averages"
           :span="windowTerms.length"
+          :window="windowTerms"
+          :long="sideLong"
           :height="height"
           :next="nextDifficulty"
           :estimating="estimating"
@@ -230,6 +233,7 @@ function trackSpotlight(event: PointerEvent) {
             @pointermove="trackSpotlight"
             @window="windowTerms = $event"
             @strike="strike = $event"
+            @side="sideLong = $event"
             @review="review"
           />
         </div>

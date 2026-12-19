@@ -111,7 +111,7 @@ export function scaleDifficulty(base: bigint, frac: number): bigint {
 /** Exact BigInt ratio `(a / b) - 1` returned as a Number, or null when `b <= 0`. */
 export function difficultyMove(a: bigint, b: bigint): number | null {
   if (b <= 0n) return null;
-  return Number((a * 1_000_000_000n) / b) / 1e9 - 1;
+  return Number(((a - b) * 1_000_000_000n) / b) / 1e9;
 }
 
 export function formatMove(move: number | null | undefined, maxDecimals = 1): string {

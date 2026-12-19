@@ -57,24 +57,23 @@ const emit = defineEmits<{
   "open-create": [];
 }>();
 
-const BIN_STEP = 0.02;
-const BIN_EDGE = 0.2;
+const BIN_STEP_PCT = 2;
+const BIN_EDGE_PCT = 20;
 
 const BASE_BINS = (() => {
   const list: { from: number; to: number; label: string; range: string }[] = [
-    { from: -Infinity, to: -BIN_EDGE, label: "<-20%", range: "below −20%" }
+    { from: -Infinity, to: -BIN_EDGE_PCT / 100, label: "<-20%", range: "below −20%" }
   ];
-  for (let lo = -BIN_EDGE; lo < BIN_EDGE - 1e-9; lo += BIN_STEP) {
-    const a = Math.round(lo * 100);
-    const b = Math.round((lo + BIN_STEP) * 100);
+  for (let a = -BIN_EDGE_PCT; a < BIN_EDGE_PCT; a += BIN_STEP_PCT) {
+    const b = a + BIN_STEP_PCT;
     list.push({
-      from: lo,
-      to: lo + BIN_STEP,
+      from: a / 100,
+      to: b / 100,
       label: `${a > 0 ? "+" : ""}${a}%`,
       range: `${a > 0 ? "+" : ""}${a}% to ${b > 0 ? "+" : ""}${b}%`
     });
   }
-  list.push({ from: BIN_EDGE, to: Infinity, label: ">+20%", range: "above +20%" });
+  list.push({ from: BIN_EDGE_PCT / 100, to: Infinity, label: ">+20%", range: "above +20%" });
   return list;
 })();
 
@@ -270,12 +269,15 @@ function endDate(terms: ForwardWindow) {
           <div class="inputs">
             <label
               >Sort by
-              <select v-model="sort">
-                <option value="start">Earliest start</option>
-                <option value="strike">Lowest strike</option>
-                <option value="margin">Largest margin</option>
-                <option value="expiry">Soonest expiry</option>
-              </select>
+              <span class="select-wrap">
+                <select v-model="sort">
+                  <option value="start">Earliest start</option>
+                  <option value="strike">Lowest strike</option>
+                  <option value="margin">Largest margin</option>
+                  <option value="expiry">Soonest expiry</option>
+                </select>
+                <chevron-down-icon size="14" />
+              </span>
             </label>
             <label
               >Min LIT <input v-model="minMargin" inputmode="decimal" placeholder="Any" maxlength="22"
@@ -541,12 +543,43 @@ footer button:hover:not(:disabled),
   padding: 0 10px;
   margin-top: 4px;
   border: 1px solid var(--sf-line);
+  transition:
+    border-color 0.18s,
+    box-shadow 0.18s;
+}
+.select-wrap {
+  position: relative;
+  display: block;
+  margin-top: 4px;
+}
+.select-wrap select {
+  appearance: none;
+  margin-top: 0;
+  padding-right: 28px;
+  cursor: pointer;
+}
+.select-wrap svg {
+  position: absolute;
+  right: 9px;
+  top: 50%;
+  transform: translateY(-50%);
+  pointer-events: none;
+  color: var(--sf-muted);
 }
 .inputs label {
   min-width: 0;
 }
-.inputs input:focus-visible {
+.inputs input:hover,
+.inputs select:hover {
+  border-color: var(--sf-line-strong);
+}
+.inputs input:focus,
+.inputs input:focus-visible,
+.inputs select:focus,
+.inputs select:focus-visible {
+  outline: none;
   border-color: var(--sf-line-cobalt);
+  box-shadow: 0 0 0 3px var(--sf-cobalt-soft);
 }
 .checks {
   flex-wrap: wrap;
