@@ -1,19 +1,12 @@
 <script setup lang="ts">
-import { Network } from "@fleet-sdk/core";
 import { ArrowUpRightIcon, BarChart2Icon } from "@zhuowenli/vue-feather-icons";
 import { computed, ref } from "vue";
+import type { usePortfolioFutures } from "../usePortfolioFutures";
 import { DISABLE_LITHOS_TX_SIGNING } from "@/constants";
-import { forwardSignerTrees } from "@/services/lithos/forwardWallet";
-import {
-  epochOf,
-  fillIssue,
-  forwardPositionProgress,
-  lastFillHeight,
-  margin
-} from "@/services/lithos/forwards";
+import { margin } from "@/services/lithos/forwards";
 import type { ForwardOffer } from "@/services/lithos/forwards";
 import { useWalletStore } from "@/stories";
-import { boxUrlFor, explorerTxUrl, getNetworkType, shortenString } from "@/utils";
+import { boxUrlFor, explorerTxUrl, shortenString } from "@/utils";
 import ForwardTradeDialog from "@/views/lithos/components/ForwardTradeDialog.vue";
 import {
   formatAmount,
@@ -23,39 +16,19 @@ import {
   formatMove,
   formatWindow
 } from "@/views/lithos/forwardFormat";
-import { useForwardsMarket } from "@/views/lithos/useForwardsMarket";
 
-defineProps<{ showBlocks: boolean }>();
-const mainnet = getNetworkType() === Network.Mainnet;
+const props = defineProps<{
+  showBlocks: boolean;
+  futures: ReturnType<typeof usePortfolioFutures>;
+}>();
 const wallet = useWalletStore();
-const market = useForwardsMarket(() => mainnet && wallet.connected);
-const { positions, positionLive, offers, offerLive, height, accumulator, issue } = market;
-const owned = computed(() => forwardSignerTrees(wallet.allAddresses));
-const currentEpoch = computed(() => (height.value === undefined ? null : epochOf(height.value)));
+const { mainnet, market, myPositions, myOffers } = props.futures;
+const { positionLive, offerLive, issue } = market;
 const tradeDialog = ref<InstanceType<typeof ForwardTradeDialog>>();
 const submitted = ref("");
 const canCancel = computed(
   () =>
     wallet.connected && offerLive.value && !DISABLE_LITHOS_TX_SIGNING && !tradeDialog.value?.busy
-);
-
-const myPositions = computed(() =>
-  positions.value.flatMap(({ value: position, pending }) => {
-    const { terms, longTree, shortTree } = position;
-    const long = owned.value.has(longTree);
-    const short = owned.value.has(shortTree);
-    if (!long && !short) return [];
-    const progress = forwardPositionProgress(terms, accumulator.value, currentEpoch.value, pending);
-    const side = long ? (short ? "Both sides" : "Long") : "Short";
-    const net = progress.mark
-      ? long && short
-        ? 0n
-        : long
-          ? progress.mark.shift
-          : -progress.mark.shift
-      : null;
-    return [{ position, side, net, pending, ...progress }];
-  })
 );
 
 const positionTotals = computed(() => {
@@ -70,29 +43,6 @@ const positionTotals = computed(() => {
   return { stake, transfer, ready };
 });
 
-const myOffers = computed(() =>
-  offers.value.flatMap(({ value: offer, pending }) => {
-    if (!owned.value.has(offer.makerTree)) return [];
-    const reason = height.value ? fillIssue(offer, height.value) : undefined;
-    const status = pending
-      ? "Pending"
-      : reason === "Offer expired."
-        ? "Expired"
-        : reason
-          ? "Unavailable"
-          : "Open";
-    return [
-      {
-        offer,
-        pending,
-        status,
-        reason,
-        deadline: Math.min(offer.expiry, lastFillHeight(offer.terms.start))
-      }
-    ];
-  })
-);
-
 function cancelOffer(offer: ForwardOffer) {
   submitted.value = "";
   void tradeDialog.value?.open({ kind: "cancel", offer });
@@ -106,8 +56,8 @@ function cancelOffer(offer: ForwardOffer) {
   >
     {{
       mainnet
-        ? "Connect your wallet to view your difficulty forwards."
-        : "Difficulty Forwards is available on Mainnet."
+        ? "Connect your wallet to view your difficulty futures."
+        : "Difficulty Futures is available on Mainnet."
     }}
   </div>
   <div v-else>
@@ -115,13 +65,13 @@ function cancelOffer(offer: ForwardOffer) {
       class="flex flex-wrap items-center justify-between gap-2 border-b border-[color:var(--sf-line)] px-4 py-3"
     >
       <h2 class="sf-display text-[16px] font-bold text-[color:var(--sf-ink)]">
-        Difficulty Forwards
+        Difficulty Futures
       </h2>
       <router-link
         :to="{ name: 'zc-lithos-forwards' }"
-        class="sf-btn-outline inline-flex h-8 items-center gap-1.5 rounded-xl px-3 text-xs"
+        class="browse-link sf-btn-outline inline-flex h-8 items-center gap-1.5 rounded-xl px-3 text-xs"
       >
-        Browse forwards <arrow-up-right-icon class="h-3.5 w-3.5" />
+        Browse futures <arrow-up-right-icon class="h-3.5 w-3.5" />
       </router-link>
     </div>
     <p
@@ -148,7 +98,7 @@ function cancelOffer(offer: ForwardOffer) {
 
     <dl
       v-if="positionLive && myPositions.length"
-      class="grid grid-cols-3 gap-2 border-b border-[color:var(--sf-line)] bg-[color:var(--sf-well-soft)]/40 px-4 py-2.5 text-[11.5px]"
+      class="position-summary grid grid-cols-3 gap-2 border-b border-[color:var(--sf-line)] bg-[color:var(--sf-well-soft)]/40 px-4 py-2.5 text-[11.5px]"
     >
       <div>
         <dt class="text-[color:var(--sf-muted)]">Margin at stake</dt>
@@ -177,7 +127,7 @@ function cancelOffer(offer: ForwardOffer) {
       <p v-if="!myPositions.length" class="empty-state">
         {{
           positionLive
-            ? "You have no open difficulty forward positions."
+            ? "You have no open difficulty futures positions."
             : "Syncing your positions…"
         }}
       </p>
@@ -193,6 +143,7 @@ function cancelOffer(offer: ForwardOffer) {
           v-for="{ position, side, mark, net, move, pending, status } in myPositions"
           :key="position.box.boxId"
           class="forward-grid item-row"
+          :class="side === 'Long' ? 'tone-long' : side === 'Short' ? 'tone-short' : 'tone-cobalt'"
         >
           <div class="flex min-w-0 items-center gap-2.5">
             <span class="order-mark" aria-hidden="true"><bar-chart2-icon class="h-4 w-4" /></span>
@@ -277,7 +228,7 @@ function cancelOffer(offer: ForwardOffer) {
         Open offers <span v-if="offerLive">· {{ myOffers.length }}</span>
       </h3>
       <p v-if="!myOffers.length" class="empty-state">
-        {{ offerLive ? "You have no open difficulty forward offers." : "Syncing your offers…" }}
+        {{ offerLive ? "You have no open difficulty futures offers." : "Syncing your offers…" }}
       </p>
       <div v-else class="divide-y divide-[color:var(--sf-line)]">
         <div class="forward-grid row-header">
@@ -288,6 +239,7 @@ function cancelOffer(offer: ForwardOffer) {
           v-for="{ offer, pending, status, reason, deadline } in myOffers"
           :key="offer.box.boxId"
           class="forward-grid item-row"
+          :class="offer.makerLong ? 'tone-long' : 'tone-short'"
         >
           <div class="flex min-w-0 items-center gap-2.5">
             <span class="order-mark" aria-hidden="true"><bar-chart2-icon class="h-4 w-4" /></span>
@@ -364,6 +316,19 @@ function cancelOffer(offer: ForwardOffer) {
 .state {
   font-family: var(--sf-font-mono);
 }
+.position-summary dd {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 480px) {
+  .position-summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .position-summary > :last-child {
+    grid-column: 1 / -1;
+    display: flex;
+    gap: 6px;
+  }
+}
 .section-heading {
   @apply border-b border-[color:var(--sf-line)] px-4 py-2.5 text-[10.5px] font-semibold uppercase tracking-[0.09em] text-[color:var(--sf-muted)];
 }
@@ -375,10 +340,25 @@ function cancelOffer(offer: ForwardOffer) {
   background: var(--sf-well-inset);
 }
 .item-row {
-  @apply grid grid-cols-2 items-center gap-3 px-4 py-3 transition-colors;
+  @apply grid grid-cols-2 items-center gap-3 px-4 py-3;
+  --row-accent: var(--sf-cobalt);
+  --row-wash: var(--sf-cobalt-soft);
+  box-shadow: inset 0 0 0 0 transparent;
+  transition:
+    background-color 0.2s var(--sf-ease),
+    box-shadow 0.22s var(--sf-ease);
+}
+.item-row.tone-long {
+  --row-accent: var(--sf-bid);
+  --row-wash: var(--sf-bid-soft);
+}
+.item-row.tone-short {
+  --row-accent: var(--sf-ask);
+  --row-wash: var(--sf-ask-soft);
 }
 .item-row:hover {
-  background: var(--sf-well-soft);
+  background-color: color-mix(in srgb, var(--row-wash) 40%, transparent);
+  box-shadow: inset 3px 0 0 0 var(--row-accent);
 }
 .item-row > :first-child {
   @apply col-span-2 lg:col-span-1;
@@ -400,6 +380,15 @@ function cancelOffer(offer: ForwardOffer) {
 }
 .explorer-link {
   @apply inline-flex items-center gap-1 rounded-md text-xs text-[color:var(--sf-muted)] hover:text-[color:var(--sf-cobalt)];
+  transition: color 0.18s var(--sf-ease);
+}
+.explorer-link svg,
+.browse-link svg {
+  transition: transform 0.2s var(--sf-ease);
+}
+.explorer-link:hover svg,
+.browse-link:hover svg {
+  transform: translate(1.5px, -1.5px);
 }
 @media (min-width: 1024px) {
   .forward-grid {

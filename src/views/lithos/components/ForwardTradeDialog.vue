@@ -192,14 +192,14 @@ defineExpose({ open, busy });
     <transition name="sf-modal">
       <div
         v-if="isOpen && action && reviewTerms"
-        class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-md"
+        class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-2 backdrop-blur-md sm:p-4"
         role="dialog"
         aria-modal="true"
         aria-labelledby="df-review-heading"
         @click.self="close"
       >
         <div
-          class="sf-modal-card sf-action-dock flex max-h-[92vh] w-full max-w-xl flex-col overflow-hidden rounded-[24px] rounded-tr-[8px]"
+          class="sf-modal-card sf-action-dock flex max-h-[94dvh] w-full max-w-xl flex-col overflow-hidden rounded-[24px] rounded-tr-[8px] [overflow-wrap:anywhere]"
           :data-tone="modalTone"
         >
           <!-- Modal Header -->
@@ -242,10 +242,10 @@ defineExpose({ open, busy });
                 >
                   {{
                     action.kind === "create"
-                      ? "Confirm New Difficulty Offer"
+                      ? "Review your offer"
                       : action.kind === "fill"
-                        ? "Confirm Counterparty Fill"
-                        : "Cancel & Refund Open Offer"
+                        ? "Review your trade"
+                        : "Cancel and refund offer"
                   }}
                 </h2>
               </div>
@@ -263,7 +263,7 @@ defineExpose({ open, busy });
           </div>
 
           <!-- Modal Body -->
-          <div class="sf-scroll min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4 text-[12.5px]">
+          <div class="sf-scroll min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-3 py-4 text-[12.5px] sm:px-5">
             <!-- Cancel Copy -->
             <div
               v-if="action.kind === 'cancel'"
@@ -273,7 +273,7 @@ defineExpose({ open, busy });
                 Refund to Maker Wallet
               </div>
               <div class="sf-serif text-[28px] font-semibold leading-none text-[color:var(--sf-ink)]">
-                {{ renderAmount(action.offer.lit, 2) }}
+                {{ renderAmount(action.offer.lit) }}
                 <span class="sf-mono text-[13px] font-semibold text-[color:var(--sf-muted)]">LIT</span>
               </div>
               <p class="text-[12px] leading-relaxed text-[color:var(--sf-muted)]">
@@ -291,11 +291,11 @@ defineExpose({ open, busy });
               >
                 <div>
                   <div class="sf-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[color:var(--sf-muted)]">
-                    Total LIT to commit (fees incl.)
+                    Total to lock including fees
                   </div>
                   <div class="mt-1 flex items-baseline gap-1.5">
                     <span class="sf-serif text-[28px] font-semibold leading-none text-[color:var(--sf-ink)]">
-                      {{ renderAmount(reviewDeposit, 2) }}
+                      {{ renderAmount(reviewDeposit) }}
                     </span>
                     <span class="sf-mono text-[12.5px] font-semibold text-[color:var(--sf-muted)]">
                       LIT
@@ -307,8 +307,9 @@ defineExpose({ open, busy });
                     Strike difficulty
                   </div>
                   <div class="sf-serif mt-1 text-[24px] font-semibold leading-none text-[color:var(--sf-cobalt)]">
-                    {{ formatDifficulty(reviewTerms.strike, 3) }}
+                    {{ formatDifficulty(reviewTerms.strike, 4) }}
                   </div>
+                  <div class="sf-mono text-[11px] text-[color:var(--sf-muted)]">{{ formatInteger(reviewTerms.strike) }}</div>
                 </div>
               </div>
 
@@ -342,7 +343,7 @@ defineExpose({ open, busy });
                 <div>
                   <dt class="text-[10.5px] text-[color:var(--sf-muted)]">Margin per side</dt>
                   <dd class="sf-mono font-semibold text-[color:var(--sf-ink)]">
-                    {{ renderAmount(reviewStake, 2) }} LIT
+                    {{ renderAmount(reviewStake) }} LIT
                   </dd>
                 </div>
                 <div>
@@ -354,7 +355,7 @@ defineExpose({ open, busy });
                 <div>
                   <dt class="text-[10.5px] text-[color:var(--sf-muted)]">ERG commit (incl. fee)</dt>
                   <dd class="sf-mono font-semibold text-[color:var(--sf-ink)]">
-                    {{ renderAmount(reviewNanoErg, 4) }} ERG
+                    {{ renderAmount(reviewNanoErg) }} ERG
                   </dd>
                 </div>
                 <div>

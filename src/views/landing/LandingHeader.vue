@@ -59,15 +59,15 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocumentClick)
 </script>
 
 <template>
-  <header class="sticky top-0 z-40 px-4 pt-3 sm:px-6">
+  <header class="sticky top-0 z-40 px-3 pt-2.5 sm:px-6 sm:pt-3">
     <div
-      class="sf-header nav-capsule mx-auto flex h-[60px] max-w-[1280px] items-center justify-between gap-4 rounded-2xl border border-[color:var(--sf-line-strong)] px-4 backdrop-blur-xl sm:px-5"
+      class="sf-header nav-capsule mx-auto flex h-[52px] max-w-[1280px] items-center justify-between gap-1 rounded-2xl border border-[color:var(--sf-line-strong)] px-2 backdrop-blur-xl sm:h-[60px] sm:gap-4 sm:px-5"
     >
       <div class="flex items-center gap-7">
-        <router-link to="/" class="group flex items-center gap-2.5">
+        <router-link to="/" aria-label="SigmaFi home" class="group flex items-center gap-2.5">
           <sigma-fi-mark :size="28" />
           <span
-            class="sf-serif text-[21px] font-semibold tracking-tight text-[color:var(--sf-ink)]"
+            class="sf-serif hidden min-[370px]:inline text-[21px] font-semibold tracking-tight text-[color:var(--sf-ink)]"
           >
             SigmaFi
           </span>
@@ -230,7 +230,7 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocumentClick)
 
         <router-link
           to="/app/market"
-          class="sf-btn-cobalt inline-flex h-9 items-center gap-1.5 rounded-full px-4 text-[13px] sm:px-5"
+          class="sf-btn-cobalt inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-full px-3 text-[13px] sm:px-5"
         >
           <span>Launch App</span>
           <arrow-up-right-icon class="h-3.5 w-3.5" />

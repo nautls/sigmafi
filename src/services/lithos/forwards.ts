@@ -1,9 +1,9 @@
+import { decode, SBool, SColl, SInt, SLong, SPair } from "@fleet-sdk/serializer";
 import type { ChainBox } from "../zc/boxes";
 import { LONG_MAX } from "../zc/boxes";
 import { isValidCompressedPubKeyHex } from "./codec";
 import { LITHOS_LIT_TOKEN_ID } from "./contracts";
 import { DF_ACCUMULATOR_NFT, DF_TREES } from "./forwardContracts";
-import { decode, SBool, SColl, SInt, SLong, SPair } from "@fleet-sdk/serializer";
 
 export const EPOCH_LENGTH = 128;
 const RING_SIZE = 128;
@@ -16,7 +16,6 @@ export const POSITION_ERG = 4_000_000n;
 export const TX_FEE = 1_000_000n;
 export const LIT_UNIT = 1_000_000_000n;
 const MAX_NOTIONAL = 1_000_000_000n * LIT_UNIT;
-const MAX_SHORT_WINDOW_NOTIONAL = 10_000n * LIT_UNIT;
 const ACCUMULATOR_DEPOSIT = 10n * LIT_UNIT;
 const INT_MAX = 2_147_483_647;
 
@@ -54,8 +53,20 @@ export function epochOf(height: number): number {
   return Math.floor((height - 1) / EPOCH_LENGTH);
 }
 
-export function windowEnd(terms: ForwardTerms): number {
+export type ForwardWindow = Pick<ForwardTerms, "start" | "length">;
+
+export function windowEnd(terms: ForwardWindow): number {
   return terms.start + terms.length - 1;
+}
+
+export const STANDARD_WINDOWS = [1, 8, 16, 40] as const;
+
+/** Shared series are anchored to epoch zero, independent of local time and block pace. */
+export function standardStarts(height: number, length: (typeof STANDARD_WINDOWS)[number]) {
+  const posting = epochOf(height + 1);
+  const first = Math.ceil((posting + MIN_LEAD) / length) * length;
+  const count = Math.floor((posting + MAX_LEAD - first) / length) + 1;
+  return Array.from({ length: Math.min(4, count) }, (_, i) => first + i * length);
 }
 
 export function lastFillHeight(start: number): number {
@@ -73,9 +84,6 @@ export function sideLit(terms: ForwardTerms): bigint {
 export function tradeTermsIssue(terms: ForwardTerms): string | undefined {
   if (!validTerms(terms) || terms.notional > MAX_NOTIONAL) {
     return "Enter a positive strike and margin and a window of 1–120 epochs.";
-  }
-  if (terms.length < 8 && terms.notional > MAX_SHORT_WINDOW_NOTIONAL) {
-    return "Windows shorter than 8 epochs have a maximum margin of 2,000 LIT per side.";
   }
 }
 
@@ -231,7 +239,7 @@ export function recordedDifficulty(acc: ForwardAccumulator, epoch: number): bigi
   return acc.ring[epoch % RING_SIZE] || null;
 }
 
-interface DifficultyPoint {
+export interface DifficultyPoint {
   epoch: number;
   difficulty: bigint | null;
 }
@@ -242,6 +250,21 @@ export function difficultyHistory(acc: ForwardAccumulator): DifficultyPoint[] {
     epoch: first + i,
     difficulty: recordedDifficulty(acc, first + i)
   }));
+}
+
+/** Keep gaps explicit, even when the recorder is several epochs behind the header. */
+export function marketHistory(
+  acc: ForwardAccumulator | null,
+  currentEpoch: number | null,
+  current: bigint | null
+): DifficultyPoint[] {
+  if (currentEpoch === null) return acc ? difficultyHistory(acc) : [];
+  const size = acc ? Math.min(currentEpoch + 1, RING_SIZE) : 1;
+  return Array.from({ length: size }, (_, i) => {
+    const epoch = currentEpoch - size + i + 1;
+    const recorded = acc && recordedDifficulty(acc, epoch);
+    return { epoch, difficulty: epoch === currentEpoch ? (current ?? recorded) : recorded };
+  });
 }
 
 /** A settlement-style mean for each complete trailing window in a contiguous epoch series. */

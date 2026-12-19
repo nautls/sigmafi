@@ -1,56 +1,30 @@
 <script setup lang="ts">
 import { Network } from "@fleet-sdk/core";
-import {
-  ActivityIcon,
-  AlertTriangleIcon,
-  ArrowUpRightIcon,
-  CheckCircleIcon,
-  ChevronDownIcon,
-  ExternalLinkIcon,
-  XIcon
-} from "@zhuowenli/vue-feather-icons";
-import { computed, ref, watch } from "vue";
+import { BookOpenIcon, CheckCircleIcon, XIcon } from "@zhuowenli/vue-feather-icons";
+import { computed, nextTick, ref, watch } from "vue";
 import ForwardDifficultyChart from "./components/ForwardDifficultyChart.vue";
-import ForwardEpochRing from "./components/ForwardEpochRing.vue";
 import ForwardTradeDialog from "./components/ForwardTradeDialog.vue";
 import ForwardsGuidePanel from "./components/ForwardsGuidePanel.vue";
 import ForwardsOfferBook from "./components/ForwardsOfferBook.vue";
 import ForwardsOfferForm from "./components/ForwardsOfferForm.vue";
 import ForwardsPositions from "./components/ForwardsPositions.vue";
-import {
-  formatDifficulty,
-  formatInteger,
-  formatLitCompact,
-  positionStatusMeta
-} from "./forwardFormat";
 import { useForwardsMarket } from "./useForwardsMarket";
 import { DISABLE_LITHOS_TX_SIGNING } from "@/constants";
-import type { ForwardAction } from "@/services/lithos/forwardWallet";
-import { forwardSignerTrees } from "@/services/lithos/forwardWallet";
+import { type ForwardAction, forwardSignerTrees } from "@/services/lithos/forwardWallet";
 import {
-  EPOCH_LENGTH,
   epochOf,
   fillIssue,
-  forwardPositionProgress,
-  margin,
-  RECORD_REWARD
+  type ForwardWindow,
+  marketHistory,
+  MAX_WINDOW,
+  trailingDifficultyAverages
 } from "@/services/lithos/forwards";
 import { useWalletStore } from "@/stories";
-import { boxUrlFor, explorerTxUrl, getNetworkType } from "@/utils";
-
-const UNIT_STORAGE_KEY = "sigmafi.forwards.showBlocks";
-
-function loadShowBlocks(): boolean {
-  try {
-    return typeof window !== "undefined" && window.localStorage.getItem(UNIT_STORAGE_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
+import { explorerTxUrl, getNetworkType } from "@/utils";
 
 const mainnet = getNetworkType() === Network.Mainnet;
 const wallet = useWalletStore();
-const market = useForwardsMarket(mainnet);
+const market = useForwardsMarket(mainnet, true);
 const {
   accumulator,
   accumulatorLive,
@@ -58,57 +32,20 @@ const {
   offerLive,
   positions,
   positionLive,
-  live,
   height,
   issue,
-  headerTipDifficulty,
   currentDifficulty,
-  currentDifficultyFromHeader
+  nextDifficulty,
+  estimating
 } = market;
 
-type ForwardsTab = "market" | "positions" | "guide";
-
-const GUIDE_PANES = [
-  { id: "overview", label: "Overview" },
-  { id: "payout", label: "Payout Explorer" },
-  { id: "terms", label: "Key Terms" },
-  { id: "hedging", label: "Hedging & Risks" }
-] as const;
-
-const tab = ref<ForwardsTab>("market");
-const guidePane = ref<(typeof GUIDE_PANES)[number]["id"]>("overview");
-const showMarketStats = ref(false);
-const workspaceStart = ref<HTMLElement>();
-const toolbar = ref<HTMLElement>();
-const showBlocks = ref(loadShowBlocks());
 const tradeDialog = ref<InstanceType<typeof ForwardTradeDialog>>();
-const offerFormRef = ref<InstanceType<typeof ForwardsOfferForm>>();
+const offerForm = ref<InstanceType<typeof ForwardsOfferForm>>();
+const guide = ref<InstanceType<typeof ForwardsGuidePanel>>();
 const submitted = ref("");
-
-watch([tab, guidePane], () => {
-  if ((workspaceStart.value?.getBoundingClientRect().top ?? 0) < 0) {
-    window.scrollTo({ top: 0, behavior: "instant" });
-  }
-});
-
-watch(showBlocks, (val) => {
-  try {
-    if (val) window.localStorage.setItem(UNIT_STORAGE_KEY, "1");
-    else window.localStorage.removeItem(UNIT_STORAGE_KEY);
-  } catch {
-    // ignore storage errors
-  }
-});
-
 const busy = computed(() => tradeDialog.value?.busy ?? false);
-const currentEpoch = computed(() => (height.value ? epochOf(height.value) : null));
-const creationEpoch = computed(() => (height.value ? epochOf(height.value + 1) : null));
-const blocksLeft = computed(() =>
-  height.value ? (epochOf(height.value) + 1) * EPOCH_LENGTH - height.value : null
-);
-
 const ownedTrees = computed(() => forwardSignerTrees(wallet.allAddresses));
-
+const currentEpoch = computed(() => (height.value ? epochOf(height.value) : null));
 const orderBook = computed(() =>
   offers.value.map(({ value: offer, pending }) => ({
     offer,
@@ -117,68 +54,51 @@ const orderBook = computed(() =>
     issue: height.value ? fillIssue(offer, height.value) : "Waiting for chain height."
   }))
 );
-
-const activeOffers = computed(() =>
-  orderBook.value.filter(({ issue: rowIssue, pending }) => !rowIssue && !pending)
+const ready = computed(
+  () => offerLive.value && accumulatorLive.value && !!accumulator.value && !busy.value
 );
-
-// Book depth by taker side (makerShort => taker goes long; makerLong => taker goes short)
-const bookSplit = computed(() => {
-  let longOffersCount = 0;
-  let shortOffersCount = 0;
-  let longMargin = 0n;
-  let shortMargin = 0n;
-  for (const { offer } of activeOffers.value) {
-    const m = margin(offer.terms);
-    if (!offer.makerLong) {
-      longOffersCount++;
-      longMargin += m;
-    } else {
-      shortOffersCount++;
-      shortMargin += m;
-    }
-  }
-  const totalMargin = longMargin + shortMargin;
-  const longPct =
-    totalMargin > 0n ? Number((longMargin * 1000n) / totalMargin) / 10 : 50;
-  return {
-    longOffersCount,
-    shortOffersCount,
-    longMargin,
-    shortMargin,
-    totalMargin,
-    longPct
-  };
-});
-
-// Position status counts & total open margin (matches customWebDocs MarketPanel)
-const positionStats = computed(() => {
-  let waiting = 0;
-  let inWindow = 0;
-  let settleable = 0;
-  let refundable = 0;
-  let openMargin = 0n;
-  for (const { value, pending } of positions.value) {
-    if (!pending) openMargin += 2n * margin(value.terms);
-    const { status } = forwardPositionProgress(
-      value.terms,
-      accumulator.value,
-      currentEpoch.value,
-      pending
-    );
-    const key = positionStatusMeta(status).key;
-    if (key === "waiting") waiting++;
-    else if (key === "in_window") inWindow++;
-    else if (key === "settleable") settleable++;
-    else if (key === "refundable") refundable++;
-  }
-  return { waiting, inWindow, settleable, refundable, openMargin };
-});
-
-const tradeReady = computed(() => mainnet && wallet.connected && !DISABLE_LITHOS_TX_SIGNING);
-const createReady = computed(
-  () => tradeReady.value && accumulatorLive.value && !!accumulator.value && offerLive.value
+const windowTerms = ref<ForwardWindow>({ start: 0, length: 16 });
+const strike = ref<bigint | null>(null);
+const history = computed(() =>
+  marketHistory(accumulator.value, currentEpoch.value, currentDifficulty.value)
 );
+const averages = computed(() => {
+  const span = windowTerms.value.length;
+  return Number.isInteger(span) && span >= 1 && span <= MAX_WINDOW
+    ? trailingDifficultyAverages(history.value, span)
+    : [];
+});
+const average = computed(() => averages.value.at(-1)?.difficulty ?? null);
+
+const unitKey = "sigmafi.forwards.showBlocks";
+const showBlocks = ref(false);
+try {
+  showBlocks.value = localStorage.getItem(unitKey) === "1";
+} catch {
+  // Storage is optional in private browsing.
+}
+watch(showBlocks, (value) => {
+  try {
+    localStorage.setItem(unitKey, value ? "1" : "0");
+  } catch {
+    // Keep the selection in memory for this session.
+  }
+});
+const mobileNav = ref<HTMLElement>();
+const tab = ref<"book" | "positions">("book");
+const mobileTrade = ref(true);
+
+function showPanel(panel: "offer" | "book" | "positions") {
+  mobileTrade.value = panel === "offer";
+  if (panel !== "offer") tab.value = panel;
+}
+
+async function startOffer() {
+  showPanel("offer");
+  await nextTick();
+  if (mobileNav.value?.offsetHeight) mobileNav.value.scrollIntoView({ block: "start" });
+  else offerForm.value?.focusStrike();
+}
 
 function review(next: ForwardAction) {
   submitted.value = "";
@@ -187,555 +107,134 @@ function review(next: ForwardAction) {
 
 function onTradeSubmitted(txId: string, kind: ForwardAction["kind"]) {
   submitted.value = txId;
-  if (kind === "create") {
-    offerFormRef.value?.clearMargin();
-  }
+  if (kind === "create") offerForm.value?.clearMargin();
 }
 
-function goToMarketSection(id: "forward-order-book" | "forward-create-offer") {
-  if (tab.value !== "market") {
-    tab.value = "market";
-    return;
-  }
-
-  const section = document.getElementById(id);
-  const nav = toolbar.value;
-  if (!section || !nav) return;
-  section.focus({ preventScroll: true });
-  const { top } = section.getBoundingClientRect();
-  const { bottom, height: toolbarHeight } = nav.getBoundingClientRect();
-  if (top < bottom || top > window.innerHeight - 160) {
-    const headerHeight = parseFloat(getComputedStyle(nav).top) || 0;
-    window.scrollTo({ top: window.scrollY + top - headerHeight - toolbarHeight - 10 });
-  }
-}
-
-function handlePickStartFromChart(epoch: number) {
-  offerFormRef.value?.setStartEpoch(epoch);
-  goToMarketSection("forward-create-offer");
-}
-
-function onCardPointerMove(e: MouseEvent) {
-  const el = e.currentTarget as HTMLElement;
-  const r = el.getBoundingClientRect();
-  el.style.setProperty("--spot-x", `${e.clientX - r.left}px`);
-  el.style.setProperty("--spot-y", `${e.clientY - r.top}px`);
+function trackSpotlight(event: PointerEvent) {
+  if (event.pointerType !== "mouse") return;
+  const el = event.currentTarget as HTMLElement | null;
+  if (!el) return;
+  const rect = el.getBoundingClientRect();
+  el.style.setProperty("--spot-x", `${event.clientX - rect.left}px`);
+  el.style.setProperty("--spot-y", `${event.clientY - rect.top}px`);
 }
 </script>
 
 <template>
-  <div ref="workspaceStart" class="mx-auto flex w-full max-w-[1440px] flex-1 flex-col gap-2.5 pb-2.5 text-[color:var(--sf-ink)]">
-    <!-- ================================================================
-         HERO HEADER PLATE — Ambient Orbs, Top Rim Beam & Bento Telemetry
-         ================================================================ -->
-    <section
-      class="sf-bento forwards-hero sf-rise relative overflow-hidden rounded-[24px] rounded-tl-[8px] px-4 py-2 sm:px-5"
-      @mousemove="onCardPointerMove"
-    >
-      <div class="hero-orb-left" aria-hidden="true" />
-      <div class="hero-orb-right" aria-hidden="true" />
-      <div class="hero-beam-top" aria-hidden="true" />
-
-      <div class="relative z-10 flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between">
-        <!-- Left: Icon Halo + Space Grotesk Title + Live Feed Pill -->
-        <div class="flex items-start gap-3 sm:items-center">
-          <div class="hero-icon-halo relative grid h-9 w-9 shrink-0 place-items-center rounded-xl border border-[color:var(--sf-line-cobalt)] bg-[color:var(--sf-cobalt-soft)] text-[color:var(--sf-cobalt)] sm:h-10 sm:w-10">
-            <activity-icon class="h-5 w-5" />
-          </div>
-          <div class="space-y-0.5">
-            <div class="flex flex-wrap items-center gap-2">
-              <span
-                class="sf-mono text-[9.5px] font-semibold uppercase tracking-[0.12em] text-[color:var(--sf-cobalt)]"
-              >
-                Zero-Oracle Market
-              </span>
-              <span
-                v-if="mainnet"
-                class="sf-mono inline-flex items-center gap-1.5 rounded-full border border-[color:var(--sf-line)] bg-[color:var(--sf-card-glass)] px-2 py-0.5 text-[10px] font-semibold text-[color:var(--sf-ink-2)]"
-                role="status"
-              >
-                <span
-                  class="sf-live-dot"
-                  :class="issue ? 'is-warn' : live ? '' : 'is-idle'"
-                  aria-hidden="true"
-                />
-                <span>{{ issue ? "Feed delayed" : live ? "Hergmes live" : "Syncing" }}</span>
-              </span>
-              <button
-                v-if="mainnet"
-                type="button"
-                class="sf-btn-outline inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] lg:hidden"
-                :aria-expanded="showMarketStats"
-                aria-controls="forwards-market-stats"
-                aria-label="Market stats"
-                @click="showMarketStats = !showMarketStats"
-              >
-                Stats
-                <chevron-down-icon class="h-3 w-3" :class="{ 'rotate-180': showMarketStats }" />
-              </button>
-            </div>
-            <h1
-              class="sf-display text-[24px] font-bold leading-[1.08] tracking-[-0.032em] text-[color:var(--sf-ink)] sm:text-[27px]"
-            >
-              Difficulty Forwards
-            </h1>
-            <p class="text-[12.5px] text-[color:var(--sf-ink-2)]">
-              Hedge or trade Ergo’s mining difficulty with LIT.
-            </p>
-          </div>
-        </div>
-
-        <!-- Right: 4 Elevated Luminous Stat Bento Tiles -->
-        <div
-          v-if="mainnet"
-          id="forwards-market-stats"
-          class="grid-cols-2 gap-2 sm:grid-cols-4 lg:grid"
-          :class="showMarketStats ? 'grid' : 'hidden'"
-        >
-          <!-- 1. Difficulty Now -->
-          <div
-            class="hero-stat sf-bento rounded-[16px] rounded-tl-[6px] px-3 py-1.5"
-            data-tone="cobalt"
-            @mousemove="onCardPointerMove"
-          >
-            <span class="hero-stat-beam" aria-hidden="true" />
-            <span class="hero-stat-glow" aria-hidden="true" />
-            <div class="sf-mono text-[9.5px] font-semibold uppercase tracking-[0.1em] text-[color:var(--sf-muted)]">
-              Difficulty Now
-            </div>
-            <div class="sf-serif mt-0.5 text-[23px] font-semibold leading-none tracking-[-0.025em] text-[color:var(--sf-cobalt)]">
-              {{ currentDifficulty !== null ? formatDifficulty(currentDifficulty, 2) : "—" }}
-            </div>
-            <div class="sf-mono mt-0.5 text-[10px] text-[color:var(--sf-dim)]">
-              <template v-if="currentDifficultyFromHeader && currentEpoch !== null">
-                Ep {{ formatInteger(currentEpoch) }} · Live header
-              </template>
-              <template v-else-if="accumulator">
-                Recorded ep {{ formatInteger(accumulator.lastEpoch) }}
-              </template>
-              <template v-else>Waiting for chain</template>
-            </div>
-          </div>
-
-          <!-- 2. Open Position Margin -->
-          <div
-            class="hero-stat sf-bento rounded-[16px] px-3 py-1.5"
-            data-tone="bid"
-            @mousemove="onCardPointerMove"
-          >
-            <span class="hero-stat-beam" aria-hidden="true" />
-            <span class="hero-stat-glow" aria-hidden="true" />
-            <div class="sf-mono text-[9.5px] font-semibold uppercase tracking-[0.1em] text-[color:var(--sf-muted)]">
-              Margin Locked
-            </div>
-            <div class="mt-0.5 flex items-baseline gap-1">
-              <span class="sf-serif text-[23px] font-semibold leading-none tracking-[-0.025em] text-[color:var(--sf-bid)]">
-                {{ positionLive ? formatLitCompact(positionStats.openMargin, 0) : "—" }}
-              </span>
-              <span v-if="positionLive" class="sf-mono text-[10.5px] font-semibold text-[color:var(--sf-muted)]">
-                LIT
-              </span>
-            </div>
-            <div class="sf-mono mt-0.5 text-[10px] text-[color:var(--sf-dim)]">
-              {{ positionLive ? `${formatInteger(positions.length)} open positions` : "Syncing positions" }}
-            </div>
-          </div>
-
-          <!-- 3. Order Book Liquidity -->
-          <button
-            type="button"
-            class="hero-stat sf-bento rounded-[16px] px-3 py-1.5 text-left"
-            data-tone="ask"
-            title="Jump to Order Book"
-            @mousemove="onCardPointerMove"
-            @click="goToMarketSection('forward-order-book')"
-          >
-            <span class="hero-stat-beam" aria-hidden="true" />
-            <span class="hero-stat-glow" aria-hidden="true" />
-            <div class="sf-mono text-[9.5px] font-semibold uppercase tracking-[0.1em] text-[color:var(--sf-muted)]">
-              Book Margin
-            </div>
-            <div class="mt-0.5 flex items-baseline gap-1">
-              <span class="sf-serif text-[23px] font-semibold leading-none tracking-[-0.025em] text-[color:var(--sf-ask)]">
-                {{ offerLive ? formatLitCompact(bookSplit.totalMargin, 0) : "—" }}
-              </span>
-              <span v-if="offerLive" class="sf-mono text-[10.5px] font-semibold text-[color:var(--sf-muted)]">
-                LIT
-              </span>
-            </div>
-            <div class="sf-mono mt-0.5 text-[10px] text-[color:var(--sf-dim)]">
-              <template v-if="offerLive">
-                {{ bookSplit.longOffersCount }}L · {{ bookSplit.shortOffersCount }}S fillable
-              </template>
-              <template v-else>Syncing book</template>
-            </div>
-          </button>
-
-          <!-- 4. Accumulator Reserve -->
-          <div
-            class="hero-stat sf-bento rounded-[16px] rounded-br-[6px] px-3 py-1.5"
-            data-tone="cobalt"
-            @mousemove="onCardPointerMove"
-          >
-            <span class="hero-stat-beam" aria-hidden="true" />
-            <span class="hero-stat-glow" aria-hidden="true" />
-            <div class="sf-mono text-[9.5px] font-semibold uppercase tracking-[0.1em] text-[color:var(--sf-muted)]">
-              Oracle Reserve
-            </div>
-            <div class="mt-0.5 flex items-baseline gap-1">
-              <span class="sf-serif text-[23px] font-semibold leading-none tracking-[-0.025em] text-[color:var(--sf-ink)]">
-                {{ accumulator ? formatLitCompact(accumulator.lit, 0) : "—" }}
-              </span>
-              <span v-if="accumulator" class="sf-mono text-[10.5px] font-semibold text-[color:var(--sf-muted)]">
-                LIT
-              </span>
-            </div>
-            <div class="sf-mono mt-0.5 flex items-center gap-1 text-[10px] text-[color:var(--sf-dim)]">
-              <template v-if="accumulator">
-                <span>{{ formatInteger(accumulator.lit / RECORD_REWARD) }} epochs funded</span>
-                <a
-                  class="inline-flex text-[color:var(--sf-muted)] transition-colors hover:text-[color:var(--sf-cobalt)]"
-                  :href="boxUrlFor(accumulator.box.boxId, accumulator.box.transactionId, 'lithos')"
-                  aria-label="Inspect accumulator box in explorer"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  <external-link-icon class="h-3 w-3" />
-                </a>
-              </template>
-              <template v-else>Syncing reserve</template>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Non-Mainnet Guard -->
-    <section
-      v-if="!mainnet"
-      class="sf-terminal-plate flex flex-wrap items-center justify-between gap-3 rounded-[20px] px-5 py-4 text-[13px] text-[color:var(--sf-muted)]"
-      role="status"
-    >
-      <span>Difficulty Forwards contracts are currently deployed on Ergo Mainnet.</span>
-      <router-link
-        :to="{ name: 'zc-lithos' }"
-        class="sf-btn-outline inline-flex h-8 items-center rounded-xl px-2.5 text-[11.5px]"
+  <div class="futures">
+    <header class="masthead">
+      <h1 class="sf-display">Difficulty Futures</h1>
+      <p>Trade Ergo’s average mining difficulty in LIT.</p>
+      <button
+        v-if="mainnet"
+        class="guide-button"
+        type="button"
+        title="How it works"
+        aria-label="How it works"
+        @click="guide?.open()"
       >
-        Collateral Market
-      </router-link>
-    </section>
+        <book-open-icon size="16" /> <span>How it works</span>
+      </button>
+    </header>
 
+    <p v-if="!mainnet" class="df-surface rounded-2xl p-5" role="status">
+      Difficulty Futures is available on Ergo Mainnet.
+    </p>
     <template v-else>
-      <!-- ================================================================
-           WORKSPACE TOOLBAR — Section Tabs, Unit Switcher & Portfolio Link
-           ================================================================ -->
-      <div ref="toolbar" class="forwards-toolbar sf-terminal-plate rounded-[18px] rounded-tl-[6px]">
-        <div class="flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-1 sm:px-3">
-          <div class="sf-seg" role="group" aria-label="Difficulty Forwards sections">
-            <button
-              type="button"
-              :aria-pressed="tab === 'market'"
-              class="sf-seg-btn px-1.5 py-1.5 text-[12px] sm:px-2.5"
-              :class="tab === 'market' ? 'is-active tone-cobalt' : ''"
-              @click="tab = 'market'"
-            >
-              <span>Market</span>
-            </button>
-            <button
-              type="button"
-              :aria-pressed="tab === 'positions'"
-              class="sf-seg-btn px-1.5 py-1.5 text-[12px] sm:px-2.5"
-              :class="tab === 'positions' ? 'is-active tone-cobalt' : ''"
-              @click="tab = 'positions'"
-            >
-              Open Positions
-            </button>
-            <button
-              type="button"
-              :aria-pressed="tab === 'guide'"
-              class="sf-seg-btn px-1.5 py-1.5 text-[12px] sm:px-2.5"
-              :class="tab === 'guide' ? 'is-active tone-cobalt' : ''"
-              @click="tab = 'guide'"
-            >
-              <span>How It Works</span>
-            </button>
-          </div>
-
-          <div class="flex flex-wrap items-center gap-1.5">
-            <!-- Epochs / Blocks Display Toggle -->
-            <div class="sf-seg" role="group" aria-label="Window unit display">
-              <button
-                type="button"
-                class="sf-seg-btn sf-mono px-2.5 py-1 text-[11px]"
-                :class="!showBlocks ? 'is-active tone-cobalt' : ''"
-                :aria-pressed="!showBlocks"
-                @click="showBlocks = false"
-              >
-                Epochs
-              </button>
-              <button
-                type="button"
-                class="sf-seg-btn sf-mono px-2.5 py-1 text-[11px]"
-                :class="showBlocks ? 'is-active tone-cobalt' : ''"
-                :aria-pressed="showBlocks"
-                @click="showBlocks = true"
-              >
-                Blocks
-              </button>
-            </div>
-
-            <router-link
-              :to="{ name: 'zc-lithos' }"
-              class="sf-btn-outline inline-flex h-8 items-center rounded-xl px-2.5 text-[11.5px]"
-            >
-              Collateral Market
-            </router-link>
-            <router-link
-              :to="{ name: 'zc-portfolio', query: { tab: 'forwards' } }"
-              class="sf-btn-outline inline-flex h-8 items-center gap-1 rounded-xl px-2.5 text-[11.5px]"
-            >
-              <span>Portfolio</span>
-              <arrow-up-right-icon class="h-3.5 w-3.5 opacity-70" />
-            </router-link>
-          </div>
-        </div>
-
-        <div v-if="tab === 'market'" class="flex gap-2 border-t border-[color:var(--sf-line)] px-2.5 py-1.5 lg:hidden">
-          <button
-            type="button"
-            class="sf-btn-outline rounded-lg px-2.5 py-1 text-[11.5px]"
-            @click="goToMarketSection('forward-order-book')"
-          >
-            Order Book
-          </button>
-          <button
-            type="button"
-            class="sf-btn-cobalt rounded-lg px-2.5 py-1 text-[11.5px]"
-            @click="goToMarketSection('forward-create-offer')"
-          >
-            Create Offer
-          </button>
-        </div>
-        <div
-          v-else-if="tab === 'guide'"
-          class="forwards-pane-nav"
-          role="group"
-          aria-label="Guide topics"
+      <p v-if="issue" class="notice" role="status">{{ issue }} Quotes may be out of date.</p>
+      <div v-if="submitted" class="notice success" role="status">
+        <check-circle-icon size="16" /> Transaction submitted.
+        <a
+          class="underline"
+          :href="explorerTxUrl(submitted, 'lithos')"
+          target="_blank"
+          rel="noopener noreferrer"
+          >View in explorer</a
         >
-          <button
-            v-for="pane in GUIDE_PANES"
-            :key="pane.id"
-            type="button"
-            class="forwards-pane-button"
-            :aria-pressed="guidePane === pane.id"
-            @click="guidePane = pane.id"
-          >
-            {{ pane.label }}
-          </button>
-        </div>
+        <button class="ml-auto" aria-label="Dismiss notification" @click="submitted = ''">
+          <x-icon size="16" />
+        </button>
       </div>
-
-      <!-- Alert & Confirmation Banners -->
-      <transition name="sf-swap">
-        <div
-          v-if="issue"
-          class="flex items-start gap-2.5 rounded-2xl border border-[color:var(--sf-line-ask)] bg-[color:var(--sf-ask-soft)]/60 px-3.5 py-2 text-[12px] text-[color:var(--sf-ask)]"
-          role="status"
-        >
-          <alert-triangle-icon class="mt-0.5 h-4 w-4 shrink-0" />
-          <div class="text-[color:var(--sf-ink)]">
-            <strong class="text-[color:var(--sf-ask)]">{{ issue }}</strong>
-            <span v-if="accumulator" class="ml-1 text-[color:var(--sf-muted)]">
-              Showing the last recorded chain snapshot.
-            </span>
-          </div>
-        </div>
-      </transition>
-
-      <transition name="sf-swap">
-        <div
-          v-if="submitted"
-          class="flex items-center justify-between gap-3 rounded-2xl border border-[color:var(--sf-line-bid)] bg-[color:var(--sf-bid-soft)]/60 px-3.5 py-2 text-[12px]"
-          role="status"
-        >
-          <div class="flex items-center gap-2 text-[color:var(--sf-bid)]">
-            <check-circle-icon class="h-4 w-4 shrink-0" />
-            <span class="font-semibold">Transaction broadcast to Ergo.</span>
-            <a
-              class="sf-mono inline-flex items-center gap-1 font-semibold underline hover:brightness-110"
-              :href="explorerTxUrl(submitted, 'lithos')"
-              target="_blank"
-              rel="noopener noreferrer"
+      <div class="workspace" :class="{ 'mobile-trade': mobileTrade }">
+        <forward-difficulty-chart
+          v-model:blocks="showBlocks"
+          :history="history"
+          :averages="averages"
+          :span="windowTerms.length"
+          :height="height"
+          :next="nextDifficulty"
+          :estimating="estimating"
+          :strike="strike"
+          :unavailable="!!issue"
+          @pointermove="trackSpotlight"
+        />
+        <div class="trading-panel df-surface" @pointermove="trackSpotlight">
+          <nav ref="mobileNav" class="mobile-nav" aria-label="Trading panels">
+            <button :aria-pressed="mobileTrade" @click="showPanel('offer')">New offer</button>
+            <button :aria-pressed="!mobileTrade && tab === 'book'" @click="showPanel('book')">
+              Order book
+            </button>
+            <button
+              :aria-pressed="!mobileTrade && tab === 'positions'"
+              @click="showPanel('positions')"
             >
-              <span>View in explorer</span>
-              <external-link-icon class="h-3.5 w-3.5" />
-            </a>
-          </div>
-          <button
-            type="button"
-            class="grid h-6 w-6 place-items-center rounded-md text-[color:var(--sf-muted)] hover:text-[color:var(--sf-ink)]"
-            aria-label="Dismiss notification"
-            @click="submitted = ''"
+              Positions
+            </button>
+          </nav>
+          <section
+            class="market-list df-surface"
+            aria-label="Market activity"
+            @pointermove="trackSpotlight"
           >
-            <x-icon class="h-3.5 w-3.5" />
-          </button>
-        </div>
-      </transition>
-
-      <!-- ================================================================
-           TAB VIEWS — Smooth Animated Transitions
-           ================================================================ -->
-      <transition name="sf-swap" mode="out-in">
-        <div v-if="tab === 'market'" key="market" class="market-workspace grid items-start gap-2.5">
-          <div class="market-feed grid min-w-0 gap-2.5">
-            <div class="market-difficulty grid gap-2.5">
-              <forward-difficulty-chart
-                :accumulator="accumulator"
-                :current-epoch="currentEpoch"
-                :live-epoch-difficulty="headerTipDifficulty"
-                :show-blocks="showBlocks"
-                :unavailable="!!issue"
-                @pick-start="handlePickStartFromChart"
-              />
-
-              <forward-epoch-ring
-                :current-epoch="currentEpoch"
-                :creation-epoch="creationEpoch"
-                :blocks-left="blocksLeft"
-                :accumulator="accumulator"
-                :show-blocks="showBlocks"
-              />
-            </div>
-
             <forwards-offer-book
-              id="forward-order-book"
-              tabindex="-1"
               :rows="orderBook"
+              :history="history"
               :live="offerLive"
-              :connected="wallet.connected"
-              :can-fill="offerLive && !busy"
-              :can-cancel="offerLive && tradeReady && !busy"
+              :can-fill="ready"
+              :can-cancel="offerLive && wallet.connected && !DISABLE_LITHOS_TX_SIGNING && !busy"
               :blocks="showBlocks"
               :height="height"
-              :current-epoch="currentEpoch"
+              :selected-window="windowTerms"
               :reference-difficulty="currentDifficulty"
+              :show-book="tab === 'book'"
               @fill="review({ kind: 'fill', offer: $event })"
               @cancel="review({ kind: 'cancel', offer: $event })"
-              @open-create="goToMarketSection('forward-create-offer')"
+              @open-create="startOffer"
             >
-              <div class="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-[color:var(--sf-line)] px-3.5 py-1.5">
-                <span class="sf-mono text-[10px] font-semibold uppercase tracking-[0.09em] text-[color:var(--sf-muted)]">
-                  Fillable margin
-                </span>
-                <div class="flex min-w-[210px] flex-1 flex-wrap items-center gap-x-3 gap-y-1">
-                  <div class="flex h-1.5 min-w-16 flex-1 overflow-hidden rounded-full bg-[color:var(--sf-well-inset)]">
-                    <span
-                      class="h-full bg-[color:var(--sf-bid)] transition-all duration-500"
-                      :style="{ width: `${offerLive && bookSplit.totalMargin > 0n ? bookSplit.longPct : 50}%` }"
-                    />
-                    <span class="h-full flex-1 bg-[color:var(--sf-ask)] transition-all duration-500" />
-                  </div>
-
-                  <div class="sf-mono flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
-                    <span class="flex items-center gap-1.5">
-                      <span class="h-2 w-2 rounded-full bg-[color:var(--sf-bid)]" />
-                      <strong class="text-[color:var(--sf-bid)]">Long</strong>
-                      <span class="text-[color:var(--sf-ink)]">
-                        {{ offerLive ? `${formatLitCompact(bookSplit.longMargin, 0)} LIT` : "—" }}
-                      </span>
-                      <span class="text-[color:var(--sf-muted)]">
-                        ({{ offerLive ? bookSplit.longOffersCount : "—" }})
-                      </span>
-                    </span>
-
-                    <span class="flex items-center gap-1.5">
-                      <span class="h-2 w-2 rounded-full bg-[color:var(--sf-ask)]" />
-                      <strong class="text-[color:var(--sf-ask)]">Short</strong>
-                      <span class="text-[color:var(--sf-ink)]">
-                        {{ offerLive ? `${formatLitCompact(bookSplit.shortMargin, 0)} LIT` : "—" }}
-                      </span>
-                      <span class="text-[color:var(--sf-muted)]">
-                        ({{ offerLive ? bookSplit.shortOffersCount : "—" }})
-                      </span>
-                    </span>
-                  </div>
-                </div>
-              </div>
+              <nav class="desktop-nav" aria-label="Market activity">
+                <button :aria-pressed="tab === 'book'" @click="tab = 'book'">Order book</button>
+                <button :aria-pressed="tab === 'positions'" @click="tab = 'positions'">
+                  Open positions
+                </button>
+              </nav>
             </forwards-offer-book>
-          </div>
-
-          <aside id="forward-create-offer" class="min-w-0" aria-label="Create offer" tabindex="-1">
-            <forwards-offer-form
-              ref="offerFormRef"
+            <forwards-positions
+              v-if="tab === 'positions'"
+              :positions="positions"
+              :accumulator="accumulator"
+              :live="positionLive"
+              :blocks="showBlocks"
               :current-epoch="currentEpoch"
-              :creation-epoch="creationEpoch"
-              :height="height"
-              :reference-difficulty="currentDifficulty"
-              :active-offers="activeOffers"
-              :offer-live="offerLive"
-              :create-ready="createReady"
-              :busy="busy"
-              :show-blocks="showBlocks"
-              @review="review"
+              :owned-trees="wallet.connected ? ownedTrees : undefined"
             />
-          </aside>
-        </div>
-
-        <div v-else-if="tab === 'positions'" key="positions" class="flex flex-col gap-3">
-          <div class="grid grid-cols-2 gap-2 sm:grid-cols-4" aria-label="Position lifecycle counts">
-            <div class="sf-bento rounded-xl border border-[color:var(--sf-line)] bg-[color:var(--sf-well-inset)] px-3 py-2">
-              <div class="sf-mono text-[9.5px] font-semibold uppercase tracking-[0.08em] text-[color:var(--sf-muted)]">
-                Waiting
-              </div>
-              <div class="sf-mono text-[16px] font-bold text-[color:var(--sf-ink)]">
-                {{ positionLive ? formatInteger(positionStats.waiting) : "—" }}
-              </div>
-            </div>
-            <div class="sf-bento rounded-xl border border-[color:var(--sf-line-cobalt)]/55 bg-[color:var(--sf-cobalt-soft)]/30 px-3 py-2">
-              <div class="sf-mono text-[9.5px] font-semibold uppercase tracking-[0.08em] text-[color:var(--sf-cobalt)]">
-                In Window
-              </div>
-              <div class="sf-mono text-[16px] font-bold text-[color:var(--sf-cobalt)]">
-                {{ positionLive ? formatInteger(positionStats.inWindow) : "—" }}
-              </div>
-            </div>
-            <div class="sf-bento rounded-xl border border-[color:var(--sf-line-bid)]/55 bg-[color:var(--sf-bid-soft)]/30 px-3 py-2">
-              <div class="sf-mono text-[9.5px] font-semibold uppercase tracking-[0.08em] text-[color:var(--sf-bid)]">
-                Settleable
-              </div>
-              <div class="sf-mono text-[16px] font-bold text-[color:var(--sf-bid)]">
-                {{ positionLive ? formatInteger(positionStats.settleable) : "—" }}
-              </div>
-            </div>
-            <div class="sf-bento rounded-xl border border-[color:var(--sf-line-ask)]/55 bg-[color:var(--sf-ask-soft)]/30 px-3 py-2">
-              <div class="sf-mono text-[9.5px] font-semibold uppercase tracking-[0.08em] text-[color:var(--sf-ask)]">
-                Refundable
-              </div>
-              <div class="sf-mono text-[16px] font-bold text-[color:var(--sf-ask)]">
-                {{ positionLive ? formatInteger(positionStats.refundable) : "—" }}
-              </div>
-            </div>
-          </div>
-          <forwards-positions
-            :positions="positions"
-            :accumulator="accumulator"
-            :live="positionLive"
-            :blocks="showBlocks"
-            :current-epoch="currentEpoch"
-            :owned-trees="wallet.connected ? ownedTrees : undefined"
-          />
-        </div>
-
-        <div v-else key="guide">
-          <forwards-guide-panel
-            :pane="guidePane"
+          </section>
+          <forwards-offer-form
+            ref="offerForm"
+            class="ticket"
+            :height="height"
+            :ready="ready"
             :reference-difficulty="currentDifficulty"
+            :average="average"
+            :next="nextDifficulty"
             :show-blocks="showBlocks"
+            @pointermove="trackSpotlight"
+            @window="windowTerms = $event"
+            @strike="strike = $event"
+            @review="review"
           />
         </div>
-      </transition>
-
-      <!-- Frosted Review & Sign Modal -->
+      </div>
+      <forwards-guide-panel ref="guide" :accumulator="accumulator" />
       <forward-trade-dialog
         ref="tradeDialog"
         :market="market"
@@ -747,256 +246,309 @@ function onCardPointerMove(e: MouseEvent) {
 </template>
 
 <style scoped>
-.forwards-toolbar {
-  position: sticky;
-  top: var(--sf-header-h, 0px);
-  z-index: 20;
+.futures {
+  --violet: color-mix(in srgb, var(--sf-cobalt) 30%, #b359ff);
+  --gap: clamp(12px, 1.25vw, 20px);
+  --inset: clamp(16px, 1.55vw, 24px);
+  width: 100%;
+  max-width: 1392px;
+  margin-inline: auto;
+  color: var(--sf-ink);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
 }
-
-.market-feed {
-  container-type: inline-size;
+:global(:root[data-theme="light"] .futures) {
+  --violet: #8050d6;
 }
-
-@container (min-width: 610px) {
-  .market-difficulty {
-    grid-template-columns: minmax(0, 1fr) 184px;
-  }
-}
-
-@media (min-width: 1024px) {
-  .market-workspace {
-    grid-template-columns: minmax(0, 1fr) minmax(320px, 27%);
-  }
-}
-
-.forwards-pane-nav {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 2px 6px;
-  padding: 2px 10px;
-  border-top: 1px solid var(--sf-line);
-}
-
-.forwards-pane-button {
-  padding: 5px 9px;
-  border-radius: 7px;
-  color: var(--sf-muted);
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.forwards-pane-button:hover,
-.forwards-pane-button[aria-pressed="true"] {
-  background: var(--sf-cobalt-soft);
-  color: var(--sf-cobalt);
-}
-
-.forwards-hero {
-  background: var(--sf-dock-bg);
-  border-color: var(--sf-line-strong);
-  box-shadow: var(--sf-rim-top), var(--sf-shadow-dock);
-}
-
-.hero-beam-top {
-  position: absolute;
-  top: 0;
-  left: 10%;
-  right: 10%;
-  height: 2px;
-  border-radius: 0 0 999px 999px;
-  pointer-events: none;
-  z-index: 4;
+.futures :deep(.df-surface) {
   background: linear-gradient(
-    90deg,
-    transparent,
-    rgba(var(--sf-cobalt-rgb), 0.78) 32%,
-    rgba(var(--sf-bid-rgb), 0.7) 68%,
-    transparent
+    145deg,
+    var(--sf-card-glass),
+    color-mix(in srgb, var(--sf-card) 91%, transparent)
   );
-}
-
-.hero-orb-left {
-  position: absolute;
-  top: -110px;
-  left: -60px;
-  width: 320px;
-  height: 240px;
-  border-radius: 9999px;
-  pointer-events: none;
-  z-index: 0;
-  background: radial-gradient(
-    closest-side,
-    rgba(var(--sf-cobalt-rgb), 0.18),
-    transparent 74%
-  );
-  filter: blur(26px);
-  animation: dfOrbFloat 11s ease-in-out infinite alternate;
-}
-
-.hero-orb-right {
-  position: absolute;
-  bottom: -100px;
-  right: -50px;
-  width: 340px;
-  height: 240px;
-  border-radius: 9999px;
-  pointer-events: none;
-  z-index: 0;
-  background: radial-gradient(
-    closest-side,
-    rgba(var(--sf-bid-rgb), 0.16),
-    transparent 74%
-  );
-  filter: blur(28px);
-  animation: dfOrbFloat 13s ease-in-out infinite alternate-reverse;
-}
-
-.hero-icon-halo::before {
-  content: "";
-  position: absolute;
-  inset: -6px;
-  border-radius: 9999px;
-  background: radial-gradient(
-    circle,
-    rgba(var(--sf-cobalt-rgb), 0.28),
-    rgba(var(--sf-bid-rgb), 0.12) 55%,
-    transparent 74%
-  );
-  filter: blur(7px);
-  pointer-events: none;
-  z-index: -1;
-}
-
-.hero-stat {
-  min-width: 0;
-  background: var(--sf-card);
-  border-color: var(--sf-line-strong);
+  border: 1px solid var(--sf-line);
   box-shadow: var(--sf-rim-top), var(--sf-shadow-card);
+  backdrop-filter: blur(20px);
   transition:
-    transform 0.26s var(--sf-ease),
-    border-color 0.24s var(--sf-ease),
-    box-shadow 0.28s var(--sf-ease);
+    border-color 0.25s var(--sf-ease),
+    box-shadow 0.25s var(--sf-ease);
 }
-
-.hero-stat:hover {
-  transform: translateY(-2px);
+.futures :deep(.df-surface:hover) {
+  border-color: var(--df-hover-border, var(--sf-line-strong));
+  box-shadow: var(--sf-rim-top), var(--sf-shadow-card-hover);
 }
-
-.hero-stat[data-tone="bid"]:hover {
-  border-color: var(--sf-line-bid);
-}
-
-.hero-stat[data-tone="ask"]:hover {
-  border-color: var(--sf-line-ask);
-}
-
-.hero-stat[data-tone="cobalt"]:hover {
-  border-color: var(--sf-line-cobalt);
-}
-
-.hero-stat-beam {
-  position: absolute;
-  top: 0;
-  left: 14%;
-  right: 14%;
-  height: 2px;
-  border-radius: 0 0 999px 999px;
-  pointer-events: none;
-  z-index: 3;
-  opacity: 0.78;
-  transition:
-    opacity 0.24s var(--sf-ease),
-    left 0.3s var(--sf-ease),
-    right 0.3s var(--sf-ease);
-  background: linear-gradient(
-    90deg,
-    transparent,
-    rgba(var(--sf-cobalt-rgb), 0.8),
-    transparent
-  );
-}
-
-.hero-stat[data-tone="bid"] .hero-stat-beam {
-  background: linear-gradient(
-    90deg,
-    transparent,
-    rgba(var(--sf-bid-rgb), 0.85),
-    transparent
-  );
-}
-
-.hero-stat[data-tone="ask"] .hero-stat-beam {
-  background: linear-gradient(
-    90deg,
-    transparent,
-    rgba(var(--sf-ask-rgb), 0.85),
-    transparent
-  );
-}
-
-.hero-stat:hover .hero-stat-beam {
-  opacity: 1;
-  left: 6%;
-  right: 6%;
-}
-
-.hero-stat-glow {
-  position: absolute;
-  top: -32px;
-  right: -28px;
-  width: 96px;
-  height: 96px;
-  border-radius: 9999px;
-  pointer-events: none;
-  z-index: 0;
-  opacity: 0.52;
-  filter: blur(18px);
-  transition: opacity 0.28s var(--sf-ease);
-  background: radial-gradient(
-    closest-side,
-    rgba(var(--sf-cobalt-rgb), 0.26),
-    transparent 74%
-  );
-}
-
-.hero-stat[data-tone="bid"] .hero-stat-glow {
-  background: radial-gradient(
-    closest-side,
-    rgba(var(--sf-bid-rgb), 0.24),
-    transparent 74%
-  );
-}
-
-.hero-stat[data-tone="ask"] .hero-stat-glow {
-  background: radial-gradient(
-    closest-side,
-    rgba(var(--sf-ask-rgb), 0.24),
-    transparent 74%
-  );
-}
-
-.hero-stat:hover .hero-stat-glow {
-  opacity: 0.9;
-}
-
-@keyframes dfOrbFloat {
-  0% {
-    transform: translate3d(0, 0, 0) scale(1);
-    opacity: 0.72;
+@media (hover: hover) and (pointer: fine) {
+  .futures :deep(.df-surface::after) {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+    z-index: -1;
+    opacity: 0;
+    background: radial-gradient(
+      440px circle at var(--spot-x, 50%) var(--spot-y, 20%),
+      rgba(var(--df-spot-rgb, var(--sf-cobalt-rgb)), 0.09),
+      transparent 66%
+    );
+    transition: opacity 0.34s var(--sf-ease);
   }
-  100% {
-    transform: translate3d(16px, -8px, 0) scale(1.08);
+  :global(:root[data-theme="dark"] .futures .df-surface::after) {
+    background: radial-gradient(
+      440px circle at var(--spot-x, 50%) var(--spot-y, 20%),
+      rgba(var(--df-spot-rgb, var(--sf-cobalt-rgb)), 0.14),
+      transparent 66%
+    );
+  }
+  .futures :deep(.df-surface:hover::after) {
     opacity: 1;
   }
 }
-
-@media (prefers-reduced-motion: reduce) {
-  .hero-orb-left,
-  .hero-orb-right {
-    animation: none !important;
+.futures :deep(button) {
+  transition:
+    color 0.18s,
+    background-color 0.18s,
+    border-color 0.2s,
+    transform 0.2s,
+    box-shadow 0.2s;
+}
+.futures :deep(button:disabled) {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+.futures :deep(.label-sm) {
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--sf-muted);
+}
+.masthead {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  column-gap: 10px;
+  align-items: center;
+  padding: 6px 4px var(--gap);
+  animation: df-enter 0.42s var(--sf-ease) backwards;
+}
+.masthead h1 {
+  font-size: clamp(30px, 2.6vw, 39px);
+  font-weight: 700;
+  line-height: 1.12;
+  letter-spacing: -0.048em;
+  color: #000;
+}
+:global(:root[data-theme="dark"] .futures .masthead h1) {
+  color: var(--sf-ink);
+}
+.masthead p {
+  color: var(--sf-muted);
+  margin-top: 4px;
+  font-size: 13.5px;
+}
+.guide-button,
+.notice {
+  display: flex;
+  align-items: center;
+}
+.guide-button {
+  grid-column: 2;
+  grid-row: 1 / 3;
+  justify-content: center;
+  gap: 7px;
+  min-height: 38px;
+  border-radius: 14px 14px 5px 14px;
+  border: 1px solid var(--sf-line);
+  color: var(--sf-ink-2);
+  background: var(--sf-card-glass);
+  padding: 0 14px;
+  font-weight: 550;
+}
+.guide-button:hover {
+  color: var(--sf-cobalt);
+  background: var(--sf-cobalt-soft);
+  border-color: var(--sf-line-cobalt);
+  transform: translateY(-1px);
+  box-shadow: 0 8px 20px -10px var(--sf-cobalt-glow);
+}
+.notice {
+  flex-wrap: wrap;
+  gap: 8px;
+  border-radius: 12px;
+  background: var(--sf-ask-soft);
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  color: var(--sf-ask);
+}
+.notice.success {
+  background: var(--sf-bid-soft);
+  color: var(--sf-bid);
+}
+.workspace {
+  display: grid;
+  align-items: start;
+  gap: var(--gap);
+  grid-template-columns: minmax(0, 1fr) clamp(356px, 30vw, 426px);
+  grid-template-rows: auto 1fr;
+}
+.workspace > :first-child {
+  animation: df-enter 0.48s var(--sf-ease) 55ms backwards;
+}
+.trading-panel {
+  display: contents;
+}
+.ticket {
+  grid-column: 2;
+  grid-row: 1 / 3;
+  animation: df-enter 0.48s var(--sf-ease) 105ms backwards;
+}
+.market-list {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  border-radius: 22px 8px 22px 22px;
+  min-width: 0;
+  animation: df-enter 0.48s var(--sf-ease) 150ms backwards;
+}
+@keyframes df-enter {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
   }
-  .hero-stat:hover {
-    transform: none !important;
+}
+.desktop-nav {
+  display: flex;
+  gap: 22px;
+  align-items: stretch;
+}
+:is(.desktop-nav, .mobile-nav) button {
+  position: relative;
+  font: 600 16px/1.2 var(--sf-font-display);
+  letter-spacing: -0.025em;
+  min-height: 54px;
+  color: var(--sf-muted);
+}
+:is(.desktop-nav, .mobile-nav) button:hover,
+:is(.desktop-nav, .mobile-nav) button[aria-pressed="true"] {
+  color: var(--sf-ink);
+}
+:is(.desktop-nav, .mobile-nav) button::after {
+  content: "";
+  position: absolute;
+  bottom: 0;
+  height: 2px;
+  left: 0;
+  right: 0;
+  transform: scaleX(0);
+  border-radius: 2px;
+  background: var(--sf-cobalt);
+  transition: transform 0.28s var(--sf-ease);
+}
+:is(.desktop-nav, .mobile-nav) button[aria-pressed="true"]::after {
+  transform: scaleX(1);
+}
+.mobile-nav {
+  display: none;
+}
+@media (min-width: 981px) and (max-height: 850px) {
+  .masthead {
+    padding: 0 3px 12px;
+  }
+  .masthead h1 {
+    font-size: 31px;
+  }
+  .masthead p {
+    margin-top: 2px;
+  }
+}
+@media (min-width: 981px) and (min-height: 800px) {
+  .ticket {
+    position: sticky;
+    top: calc(var(--sf-header-h) + 12px);
+  }
+}
+@media (max-width: 980px) {
+  .workspace {
+    display: block;
+  }
+  .trading-panel {
+    position: relative;
+    isolation: isolate;
+    overflow: hidden;
+    display: block;
+    margin-top: var(--gap);
+    border-radius: 22px 8px 22px 22px;
+    animation: df-enter 0.48s var(--sf-ease) 105ms backwards;
+  }
+  .trading-panel > :is(.ticket, .market-list) {
+    background: none;
+    border: none;
+    box-shadow: none;
+    backdrop-filter: none;
+    border-radius: 0 0 22px 22px;
+    animation: none;
+  }
+  .trading-panel > :is(.ticket, .market-list)::after {
+    display: none;
+  }
+  .desktop-nav,
+  .workspace:not(.mobile-trade) .ticket,
+  .mobile-trade .market-list {
+    display: none;
+  }
+  .mobile-nav {
+    display: flex;
+    padding-inline: 6px;
+    border-bottom: 1px solid var(--sf-line);
+    scroll-margin-top: calc(var(--sf-header-h) + 8px);
+  }
+  .mobile-nav button {
+    flex: 1;
+    min-height: 47px;
+    font-size: clamp(13px, 3.8vw, 16px);
+    letter-spacing: -0.02em;
+  }
+  .mobile-nav button::after {
+    inset-inline: 10%;
+  }
+  .mobile-nav button[aria-pressed="true"] {
+    color: var(--sf-cobalt);
+  }
+}
+@media (max-width: 740px) {
+  .masthead {
+    padding: 2px 2px 12px;
+  }
+  .masthead p {
+    font-size: 12.5px;
+  }
+  .masthead h1 {
+    font-size: clamp(25px, 7.4vw, 31px);
+  }
+}
+@media (max-width: 470px) {
+  .guide-button {
+    width: 40px;
+    height: 40px;
+    padding: 0;
+  }
+  .guide-button span {
+    display: none;
+  }
+}
+@media (max-width: 359px) {
+  .guide-button {
+    grid-row: 1;
+  }
+  .masthead p {
+    grid-column: 1 / -1;
+    margin-top: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .futures :deep(*),
+  .futures :deep(*::before),
+  .futures :deep(*::after) {
+    animation: none !important;
+    transition: none !important;
   }
 }
 </style>

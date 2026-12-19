@@ -1,28 +1,27 @@
 <script setup lang="ts">
-import { AlertTriangleIcon, ChevronDownIcon, LockIcon, RotateCcwIcon } from "@zhuowenli/vue-feather-icons";
-import { computed, ref, watch } from "vue";
 import {
-  difficultyMove,
+  ArrowDownRightIcon,
+  ArrowRightIcon,
+  ArrowUpRightIcon,
+  CalendarIcon,
+  ChevronDownIcon,
+  RotateCcwIcon
+} from "@zhuowenli/vue-feather-icons";
+import { computed, onUnmounted, ref, watch } from "vue";
+import {
   epochEnd,
   epochStart,
   estimateHeightDate,
   formatAmount,
+  formatAmountSigned,
   formatDifficulty,
-  formatDifficultyInput,
-  formatEpochAt,
-  formatEpochsCount,
   formatInteger,
-  formatLitCompact,
-  formatMove,
   formatShortDate,
   formatSpanBlocks,
   formatWindow,
+  nextEstimateConfidence,
   parseDifficulty,
-  parseLit,
-  perPercentLit,
-  scaleDifficulty,
-  SHORT_WINDOW_EPOCHS,
-  SHORT_WINDOW_MAX_MARGIN
+  parseLit
 } from "../forwardFormat";
 import ForwardPayoutPreview from "./ForwardPayoutPreview.vue";
 import { DISABLE_LITHOS_TX_SIGNING } from "@/constants";
@@ -30,800 +29,940 @@ import type { ForwardAction } from "@/services/lithos/forwardWallet";
 import {
   createIssue,
   EPOCH_LENGTH,
+  epochOf,
+  type ForwardTerms,
+  type ForwardWindow,
   lastFillHeight,
-  margin,
   MAX_LEAD,
   MAX_WINDOW,
   MIN_LEAD,
+  payout,
   POSITION_ERG,
   SIDE_FEE,
   sideLit,
-  TX_FEE,
-  windowEnd
+  STANDARD_WINDOWS,
+  standardStarts,
+  TX_FEE
 } from "@/services/lithos/forwards";
-import type { ForwardOffer, ForwardTerms } from "@/services/lithos/forwards";
+import type { NextDifficulty } from "@/services/lithos/nextDifficulty";
 import { useWalletStore } from "@/stories";
 
 const props = defineProps<{
-  currentEpoch: number | null;
-  creationEpoch: number | null;
   height?: number;
   referenceDifficulty: bigint | null;
-  activeOffers: readonly { offer: ForwardOffer; mine: boolean }[];
-  offerLive: boolean;
-  createReady: boolean;
-  busy: boolean;
+  average: bigint | null;
+  next: NextDifficulty | null;
   showBlocks: boolean;
+  ready: boolean;
 }>();
-
 const emit = defineEmits<{
   review: [action: Extract<ForwardAction, { kind: "create" }>];
+  window: [value: ForwardWindow];
+  strike: [value: bigint | null];
 }>();
-
 const wallet = useWalletStore();
-
-const LENGTH_PRESETS = [1, 4, 8, 40, 80, 120] as const;
-const STRIKE_STEPS = [-0.05, -0.02, 0, 0.02, 0.05] as const;
-const MARGIN_PRESETS = ["100", "200", "1000", "2000"] as const;
-
-const makerLong = ref(true);
-const strikeInput = ref("");
-const strikeEdited = ref(false);
+const long = ref(true);
+const preset = ref<(typeof STANDARD_WINDOWS)[number] | "custom">(16);
+const start = ref(0);
+const customLength = ref(16);
+const customExpiry = ref<number>();
 const marginInput = ref("200");
-const start = ref<number | undefined>(undefined);
-const length = ref(8);
-const customExpiry = ref<number | undefined>(undefined);
+const strikeField = ref<HTMLInputElement>();
+const strikeInput = ref("");
+const edited = ref(false);
+const nextTipFlash = ref(false);
+let nextTipTimer: number | undefined;
+onUnmounted(() => window.clearTimeout(nextTipTimer));
 
-const minStart = computed(() =>
-  props.creationEpoch === null ? null : props.creationEpoch + MIN_LEAD
+const nextConfidence = computed(() => (props.next ? nextEstimateConfidence(props.next) : null));
+
+function useNextStrike() {
+  if (!props.next) return;
+  setStrike(props.next.difficulty);
+  nextTipFlash.value = true;
+  window.clearTimeout(nextTipTimer);
+  nextTipTimer = window.setTimeout(() => {
+    nextTipFlash.value = false;
+  }, 2200);
+}
+
+const posting = computed(() => (props.height ? epochOf(props.height + 1) : null));
+const earliest = computed(() => (posting.value === null ? 0 : posting.value + MIN_LEAD));
+const latest = computed(() => (posting.value === null ? 0 : posting.value + MAX_LEAD));
+const starts = computed(() =>
+  props.height && preset.value !== "custom" ? standardStarts(props.height, preset.value) : []
 );
-const maxStart = computed(() =>
-  props.creationEpoch === null ? null : props.creationEpoch + MAX_LEAD
+const length = computed(() =>
+  preset.value === "custom" ? Number(customLength.value) : preset.value
 );
 
-// Initialize strike in clean compact SI notation (e.g. "6.427T", never a raw 14-digit integer)
+watch(
+  [posting, preset],
+  ([ep, series], [, old]) => {
+    if (ep === null) return;
+    if (series === "custom") {
+      if (old !== undefined && old !== "custom") customLength.value = old;
+      if (!start.value) start.value = earliest.value;
+    } else if (series !== old || !starts.value.includes(start.value)) {
+      start.value = starts.value[0];
+    }
+  },
+  { immediate: true }
+);
+watch(start, () => (customExpiry.value = undefined));
+watch([start, length], ([s, l]) => emit("window", { start: Number(s), length: l }), {
+  immediate: true
+});
+
+function setStrike(d: bigint | null) {
+  if (!d) return;
+  edited.value = true;
+  strikeInput.value = formatDifficulty(d, 4).replace(/T$/, "");
+}
 watch(
   () => props.referenceDifficulty,
-  (val) => {
-    if (val && !strikeEdited.value) {
-      strikeInput.value = formatDifficultyInput(val, 3);
-    }
+  (d) => {
+    if (!edited.value && d) strikeInput.value = formatDifficulty(d, 4).replace(/T$/, "");
   },
   { immediate: true }
 );
-
-// Initialize and clamp start epoch as chain advances
-watch(
-  [minStart, maxStart],
-  ([minS, maxS]) => {
-    if (minS === null || maxS === null) return;
-    if (start.value === undefined) {
-      start.value = minS;
-    } else if (start.value < minS) {
-      start.value = minS;
-    } else if (start.value > maxS) {
-      start.value = maxS;
-    }
-  },
-  { immediate: true }
-);
-
-const minExpiry = computed(() => (props.height ? props.height + 2 : null));
-const maxExpiry = computed(() =>
-  start.value !== undefined && Number.isInteger(start.value)
-    ? lastFillHeight(start.value)
-    : null
-);
-
-const expiry = computed<number | undefined>({
-  get: () => {
-    if (minExpiry.value === null || maxExpiry.value === null || !props.height) return undefined;
-    const raw = customExpiry.value ?? props.height + 1 + EPOCH_LENGTH;
-    return Math.min(maxExpiry.value, Math.max(minExpiry.value, raw));
-  },
-  set: (val) => {
-    customExpiry.value = val;
-  }
-});
-
-const parsedStrike = computed(() => parseDifficulty(strikeInput.value));
-const parsedMargin = computed(() => parseLit(marginInput.value));
-
+const explicitUnit = computed(() => /[kmgtpe]$/i.test(strikeInput.value));
+const strike = computed(() => parseDifficulty(strikeInput.value + (explicitUnit.value ? "" : "T")));
+watch(strike, (value) => emit("strike", value), { immediate: true });
+const stake = computed(() => parseLit(marginInput.value));
 const terms = computed<ForwardTerms>(() => ({
-  strike: parsedStrike.value ?? 0n,
-  notional: (parsedMargin.value ?? 0n) * 5n,
-  start: Number(start.value ?? 0),
-  length: Number(length.value)
+  start: Number(start.value),
+  length: length.value,
+  notional: (stake.value ?? 0n) * 5n,
+  strike: strike.value ?? 0n
 }));
-
-const stake = computed(() => margin(terms.value));
-const totalLockLit = computed(() => (stake.value > 0n ? sideLit(terms.value) : 0n));
-const offerErg = POSITION_ERG / 2n;
-const strikeMove = computed(() =>
-  props.referenceDifficulty && parsedStrike.value
-    ? difficultyMove(parsedStrike.value, props.referenceDifficulty)
-    : null
+const cutoff = computed(() => lastFillHeight(Number(start.value)));
+const expiry = computed(
+  () => customExpiry.value ?? Math.min(cutoff.value, (props.height ?? 0) + EPOCH_LENGTH + 1)
 );
-
-const shortWindowCapped = computed(() => length.value < SHORT_WINDOW_EPOCHS);
-const overShortCap = computed(
-  () => shortWindowCapped.value && stake.value > SHORT_WINDOW_MAX_MARGIN
-);
-
-const createError = computed(() => {
-  if (!props.height) return "Waiting for chain height.";
-  if (strikeInput.value && parsedStrike.value === null) {
-    return "Enter a valid difficulty like 6T, 6.42T, or 500G.";
-  }
-  if (marginInput.value && parsedMargin.value === null) {
-    return "Enter a valid LIT margin amount.";
-  }
-  return createIssue(terms.value, Number(expiry.value), props.height);
+const error = computed(() => {
+  if (!props.height) return "";
+  if (length.value < 1 || length.value > MAX_WINDOW || !Number.isInteger(length.value))
+    return "Choose a length of 1–120 whole epochs.";
+  if (!Number.isInteger(start.value) || start.value < earliest.value || start.value > latest.value)
+    return `Choose a start from epoch ${formatInteger(earliest.value)} to ${formatInteger(latest.value)}.`;
+  if (!strike.value) return "Enter a positive strike in trillions, for example 62.5.";
+  if (!stake.value) return "Enter a positive LIT margin with up to 9 decimals.";
+  return createIssue(terms.value, expiry.value, props.height);
+});
+const example = computed(() => {
+  if (!props.height || error.value || !stake.value || !strike.value) return null;
+  const sum = (strike.value * BigInt(length.value) * 105n) / 100n;
+  const shift = payout(terms.value, sum);
+  return (long.value ? shift : -shift) - SIDE_FEE;
 });
 
-// Timeline percentages (now | lead | window) matching customWebDocs Timeline
-const timeline = computed(() => {
-  if (props.currentEpoch === null || start.value === undefined || !props.height) return null;
-  const lead = Math.max(1, start.value - props.currentEpoch);
-  const total = lead + length.value;
-  const nowPct = Math.max(3, (1 / total) * 100);
-  const leadPct = Math.max(3, ((lead - 1) / total) * 100);
-  const winPct = Math.max(8, 100 - nowPct - leadPct);
-  const startDate = estimateHeightDate(epochStart(start.value), props.height);
-  const endDate = estimateHeightDate(epochEnd(windowEnd(terms.value)), props.height);
-  return {
-    nowPct,
-    leadPct,
-    winPct,
-    startDate: formatShortDate(startDate),
-    endDate: formatShortDate(endDate),
-    startsInBlocks: Math.max(0, epochStart(start.value) - props.height - 1)
-  };
-});
-
-// Similar offers in the book (matching customWebDocs Similar component)
-const similarOffers = computed(() => {
-  if (start.value === undefined) return [];
-  const targetStart = start.value;
-  return props.activeOffers
-    .filter(
-      ({ offer, mine }) =>
-        !mine &&
-        offer.terms.length === length.value &&
-        Math.abs(offer.terms.start - targetStart) <= 3
-    )
-    .sort(
-      (a, b) =>
-        Math.abs(a.offer.terms.start - targetStart) - Math.abs(b.offer.terms.start - targetStart) ||
-        (a.offer.terms.strike < b.offer.terms.strike ? -1 : 1)
-    )
-    .slice(0, 6);
-});
-
-function isMoreCompetitive(other: ForwardOffer): boolean {
-  if (!parsedStrike.value || other.makerLong !== makerLong.value) return false;
-  if (other.terms.strike === parsedStrike.value) return false;
-  return makerLong.value
-    ? other.terms.strike > parsedStrike.value
-    : other.terms.strike < parsedStrike.value;
-}
-
-function applyStrikeOffset(frac: number) {
-  if (!props.referenceDifficulty) return;
-  strikeEdited.value = true;
-  const target = frac === 0 ? props.referenceDifficulty : scaleDifficulty(props.referenceDifficulty, frac);
-  strikeInput.value = formatDifficultyInput(target, 3);
-}
-
-function nudgeStart(delta: number) {
-  if (start.value === undefined || minStart.value === null || maxStart.value === null) return;
-  start.value = Math.min(maxStart.value, Math.max(minStart.value, start.value + delta));
+const clock = computed(() => props.height && { height: props.height, now: Date.now() });
+function dates(s: number) {
+  if (
+    !clock.value ||
+    !Number.isInteger(s) ||
+    s < earliest.value ||
+    s > latest.value ||
+    !Number.isInteger(length.value) ||
+    length.value < 1 ||
+    length.value > MAX_WINDOW
+  )
+    return "—";
+  const { height, now } = clock.value;
+  const at = (h: number) => formatShortDate(estimateHeightDate(h, height, now));
+  return `${at(epochStart(s))} – ${at(epochEnd(s + length.value - 1))}`;
 }
 
 function submit() {
-  if (!props.createReady || createError.value || props.busy || expiry.value === undefined) return;
+  if (!wallet.connected) {
+    void wallet.connect("nautilus");
+    return;
+  }
+  if (!props.ready || !props.height || error.value || DISABLE_LITHOS_TX_SIGNING) return;
   emit("review", {
     kind: "create",
-    makerLong: makerLong.value,
+    makerLong: long.value,
     terms: terms.value,
     expiry: expiry.value
   });
 }
 
-function clearMargin() {
-  marginInput.value = "";
-}
-
-function onDockPointerMove(e: MouseEvent) {
-  const el = e.currentTarget as HTMLElement;
-  const r = el.getBoundingClientRect();
-  el.style.setProperty("--spot-x", `${e.clientX - r.left}px`);
-  el.style.setProperty("--spot-y", `${e.clientY - r.top}px`);
-}
-
-function setStartEpoch(epoch: number) {
-  if (minStart.value === null || maxStart.value === null) return;
-  start.value = Math.min(maxStart.value, Math.max(minStart.value, epoch));
+function reset() {
+  long.value = true;
+  preset.value = 16;
+  start.value = props.height ? standardStarts(props.height, 16)[0] : 0;
   customExpiry.value = undefined;
+  marginInput.value = "200";
+  edited.value = false;
+  strikeInput.value = props.referenceDifficulty
+    ? formatDifficulty(props.referenceDifficulty, 4).replace(/T$/, "")
+    : "";
 }
-
-defineExpose({ clearMargin, setStartEpoch });
+defineExpose({
+  clearMargin: () => (marginInput.value = ""),
+  focusStrike: () => {
+    strikeField.value?.focus();
+    strikeField.value?.select();
+  }
+});
 </script>
 
 <template>
-  <div class="space-y-2.5">
-    <form
-      class="sf-action-dock rounded-[22px] rounded-tr-[8px]"
-      :data-tone="makerLong ? 'bid' : 'ask'"
-      @mousemove="onDockPointerMove"
-      @submit.prevent="submit"
-    >
-      <div class="sf-panel-head flex items-center justify-between gap-2 px-3 py-1.5">
-        <h2 class="sf-display text-[17px] font-bold text-[color:var(--sf-ink)]">Create Offer</h2>
-        <span
-          v-if="referenceDifficulty"
-          class="sf-mono rounded-[7px] border border-[color:var(--sf-line)] bg-[color:var(--sf-well-inset)] px-2 py-0.5 text-[11px] text-[color:var(--sf-muted)]"
-        >
-          Spot {{ formatDifficulty(referenceDifficulty, 2) }}
-        </span>
-      </div>
-
-      <div class="space-y-2 px-3 py-2.5">
-        <div class="grid grid-cols-2 gap-2" role="group" aria-label="Offer side">
-          <button
-            type="button"
-            class="side-tile sf-bento rounded-xl rounded-tl-[6px] px-2.5 py-1 text-center"
-            :class="makerLong ? 'is-selected tone-bid' : ''"
-            :aria-pressed="makerLong"
-            title="Wins when average difficulty is above the strike"
-            @mousemove="onDockPointerMove"
-            @click="makerLong = true"
-          >
-            <span class="sf-display text-[13.5px] font-bold text-[color:var(--sf-bid)]">
-              ▲ Long Difficulty
-            </span>
-          </button>
-
-          <button
-            type="button"
-            class="side-tile sf-bento rounded-xl rounded-tr-[6px] px-2.5 py-1 text-center"
-            :class="!makerLong ? 'is-selected tone-ask' : ''"
-            :aria-pressed="!makerLong"
-            title="Wins when average difficulty is below the strike"
-            @mousemove="onDockPointerMove"
-            @click="makerLong = false"
-          >
-            <span class="sf-display text-[13.5px] font-bold text-[color:var(--sf-ask)]">
-              ▼ Short Difficulty
-            </span>
-          </button>
-        </div>
-
-        <!-- Strike and margin -->
-        <div class="grid grid-cols-2 gap-2.5">
-          <!-- Strike Difficulty -->
-          <div class="min-w-0 space-y-1">
-            <div class="flex flex-wrap items-center justify-between gap-x-1">
-              <label
-                for="df-strike-input"
-                class="sf-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[color:var(--sf-muted)]"
-              >
-                Strike
-              </label>
-              <span
-                v-if="strikeMove !== null"
-                class="sf-mono text-[10px] font-semibold"
-                :class="
-                  strikeMove === 0
-                    ? 'text-[color:var(--sf-muted)]'
-                    : strikeMove > 0
-                      ? 'text-[color:var(--sf-bid)]'
-                      : 'text-[color:var(--sf-ask)]'
-                "
-              >
-                {{ formatMove(strikeMove, 2) }} vs now
-              </span>
-            </div>
-
-            <div
-              class="sf-input-well flex h-8 items-center justify-between rounded-lg px-2.5"
-              :data-tone="strikeInput && parsedStrike === null ? 'ask' : makerLong ? 'bid' : 'ask'"
-            >
-              <input
-                id="df-strike-input"
-                v-model.trim="strikeInput"
-                type="text"
-                spellcheck="false"
-                placeholder="e.g. 6.43T"
-                title="Use compact difficulty units, such as 6.43T or 500G"
-                class="sf-mono w-full min-w-0 bg-transparent text-[14px] font-bold text-[color:var(--sf-ink)] placeholder-[color:var(--sf-dim)] outline-none"
-                required
-                @input="strikeEdited = true"
-              />
-            </div>
-
-            <div class="grid grid-cols-5 gap-1">
-              <button
-                v-for="st in STRIKE_STEPS"
-                :key="st"
-                type="button"
-                class="sf-mono min-w-0 rounded-md border border-[color:var(--sf-line)] bg-[color:var(--sf-well-inset)] py-0.5 text-[10px] font-semibold text-[color:var(--sf-muted)] transition-colors hover:border-[color:var(--sf-line-cobalt)] hover:text-[color:var(--sf-cobalt)] disabled:opacity-40"
-                :disabled="!referenceDifficulty"
-                @click="applyStrikeOffset(st)"
-              >
-                {{ st === 0 ? "Now" : formatMove(st, 0) }}
-              </button>
-            </div>
-          </div>
-
-          <!-- Margin (Your Stake) -->
-          <div class="min-w-0 space-y-1">
-            <div class="flex flex-wrap items-center justify-between gap-x-1">
-              <label
-                for="df-margin-input"
-                class="sf-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[color:var(--sf-muted)]"
-              >
-                Margin
-              </label>
-              <span v-if="stake > 0n" class="sf-mono text-[10px] text-[color:var(--sf-muted)]" title="LIT transferred per 1% move">
-                ±{{ formatLitCompact(perPercentLit(stake), 2) }} / 1%
-              </span>
-            </div>
-
-            <div
-              class="sf-input-well flex h-8 items-center justify-between rounded-lg px-2.5"
-              :data-tone="overShortCap || (marginInput && parsedMargin === null) ? 'ask' : 'cobalt'"
-            >
-              <input
-                id="df-margin-input"
-                v-model.trim="marginInput"
-                inputmode="decimal"
-                placeholder="200"
-                class="sf-mono w-full min-w-0 bg-transparent text-[14px] font-bold text-[color:var(--sf-ink)] placeholder-[color:var(--sf-dim)] outline-none"
-                required
-              />
-              <span class="sf-mono ml-2 text-[11.5px] font-semibold text-[color:var(--sf-muted)]">
-                LIT
-              </span>
-            </div>
-
-            <div class="grid grid-cols-4 gap-1">
-              <button
-                v-for="preset in MARGIN_PRESETS"
-                :key="preset"
-                type="button"
-                class="sf-mono min-w-0 rounded-md border py-0.5 text-[10px] font-semibold transition-colors"
-                :class="
-                  marginInput === preset
-                    ? 'border-[color:var(--sf-line-cobalt)] bg-[color:var(--sf-cobalt-soft)] text-[color:var(--sf-cobalt)]'
-                    : 'border-[color:var(--sf-line)] bg-[color:var(--sf-well-inset)] text-[color:var(--sf-muted)] hover:border-[color:var(--sf-line-strong)] hover:text-[color:var(--sf-ink)]'
-                "
-                @click="marginInput = preset"
-              >
-                {{ formatInteger(Number(preset)) }}
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <div class="rounded-xl border border-[color:var(--sf-line)] bg-[color:var(--sf-well-inset)]/60 px-2.5 py-2">
-          <!-- Window start -->
-          <div class="space-y-1.5">
-            <div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
-              <span
-                class="sf-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[color:var(--sf-muted)]"
-              >
-                Window starts
-              </span>
-              <div class="flex items-center gap-1.5">
-                <span class="sf-mono text-[11.5px] font-semibold text-[color:var(--sf-ink)]">
-                  <template v-if="start !== undefined">
-                    {{ formatEpochAt(start, showBlocks) }}
-                    <span v-if="timeline" class="font-normal text-[color:var(--sf-muted)]">
-                      · in ~{{ formatSpanBlocks(timeline.startsInBlocks) }}
-                    </span>
-                  </template>
-                  <template v-else>—</template>
-                </span>
-                <button
-                  type="button"
-                  class="sf-btn-outline grid h-5 w-5 place-items-center rounded-md text-[12px] font-bold"
-                  :disabled="start === undefined || minStart === null || start <= minStart"
-                  aria-label="Earlier start epoch"
-                  @click="nudgeStart(-1)"
-                >
-                  −
-                </button>
-                <button
-                  type="button"
-                  class="sf-btn-outline grid h-5 w-5 place-items-center rounded-md text-[12px] font-bold"
-                  :disabled="start === undefined || maxStart === null || start >= maxStart"
-                  aria-label="Later start epoch"
-                  @click="nudgeStart(1)"
-                >
-                  +
-                </button>
-              </div>
-            </div>
-
-            <input
-              v-if="minStart !== null && maxStart !== null && start !== undefined"
-              v-model.number="start"
-              type="range"
-              :min="minStart"
-              :max="maxStart"
-              step="1"
-              class="sf-range block"
-              aria-label="Window start epoch"
-              title="Windows open at least 2 epochs ahead"
-            />
-          </div>
-
-          <!-- Window length -->
-          <div class="mt-2 space-y-1.5 border-t border-[color:var(--sf-line)] pt-1">
-            <div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
-              <span
-                class="sf-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[color:var(--sf-muted)]"
-              >
-                Window length
-              </span>
-              <span class="sf-mono text-[11.5px] font-semibold text-[color:var(--sf-ink)]">
-                {{ formatEpochsCount(length, showBlocks) }}
-                <span class="font-normal text-[color:var(--sf-muted)]">
-                  · ~{{ formatSpanBlocks(length * EPOCH_LENGTH) }}
-                </span>
-              </span>
-            </div>
-
-            <input
-              v-model.number="length"
-              type="range"
-              min="1"
-              :max="MAX_WINDOW"
-              step="1"
-              class="sf-range block"
-              aria-label="Window length in epochs"
-            />
-
-            <div class="flex flex-wrap items-center gap-1 pt-0.5">
-              <button
-                v-for="n in LENGTH_PRESETS"
-                :key="n"
-                type="button"
-                :title="`${formatEpochsCount(n, false)} (~${formatSpanBlocks(n * EPOCH_LENGTH)})`"
-                class="sf-mono rounded-[7px] border px-1.5 py-0.5 text-[10px] font-semibold transition-all"
-                :class="
-                  length === n
-                    ? 'border-[color:var(--sf-line-cobalt)] bg-[color:var(--sf-cobalt-soft)] text-[color:var(--sf-cobalt)]'
-                    : 'border-[color:var(--sf-line)] bg-[color:var(--sf-card)] text-[color:var(--sf-muted)] hover:border-[color:var(--sf-line-strong)] hover:text-[color:var(--sf-ink)]'
-                "
-                @click="length = n"
-              >
-                {{ showBlocks ? `${formatInteger(n * EPOCH_LENGTH)} blk` : `${n} ep` }}
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <div
-          v-if="shortWindowCapped"
-          class="flex items-start gap-2 rounded-xl border px-2.5 py-1.5 text-[11.5px] leading-relaxed"
-          :class="
-            overShortCap
-              ? 'border-[color:var(--sf-line-ask)] bg-[color:var(--sf-ask-soft)]/55 text-[color:var(--sf-ask)]'
-              : 'border-[color:var(--sf-line)] bg-[color:var(--sf-well-inset)] text-[color:var(--sf-muted)]'
-          "
-        >
-          <alert-triangle-icon class="mt-0.5 h-4 w-4 shrink-0" />
-          <span>
-            Windows shorter than {{ formatEpochsCount(SHORT_WINDOW_EPOCHS, showBlocks) }} are capped
-            at <strong class="sf-mono">{{ formatAmount(SHORT_WINDOW_MAX_MARGIN, 0) }} LIT</strong>
-            margin per side.
-          </span>
-        </div>
-
-        <details class="group self-start rounded-xl border border-[color:var(--sf-line)] bg-[color:var(--sf-well-inset)]/60">
-          <summary class="offer-details-summary flex-wrap gap-x-2 gap-y-1 px-2.5 py-1.5">
-            <span class="sf-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[color:var(--sf-muted)]">
-              Offer expiry
-            </span>
-            <span class="flex items-center gap-1.5">
-              <span class="sf-mono text-[11px] font-semibold text-[color:var(--sf-ink)]">
-                <template v-if="expiry !== undefined && height">
-                  #{{ formatInteger(expiry) }}
-                  <span class="font-normal text-[color:var(--sf-muted)]">
-                    · in ~{{ formatSpanBlocks(Math.max(0, expiry - height - 1)) }}
-                  </span>
-                </template>
-                <template v-else>—</template>
-              </span>
-              <chevron-down-icon class="h-3.5 w-3.5 shrink-0 text-[color:var(--sf-muted)] group-open:rotate-180" />
-            </span>
-          </summary>
-          <div class="space-y-2 px-3 pb-3">
-            <input
-              v-if="minExpiry !== null && maxExpiry !== null && expiry !== undefined"
-              v-model.number="expiry"
-              type="range"
-              :min="minExpiry"
-              :max="maxExpiry"
-              step="1"
-              class="sf-range"
-              aria-label="Offer expiry block height"
-            />
-
-            <div
-              v-if="minExpiry !== null && maxExpiry !== null"
-              class="sf-mono flex justify-between text-[10.5px] text-[color:var(--sf-dim)]"
-            >
-              <span>#{{ formatInteger(minExpiry) }} · soonest</span>
-              <span>#{{ formatInteger(maxExpiry) }} · last fill</span>
-            </div>
-            <p class="text-[11px] leading-relaxed text-[color:var(--sf-muted)]">
-              Defaults to 1 epoch (~4.3 h). You can cancel any unfilled offer.
-            </p>
-            <button
-              v-if="customExpiry !== undefined"
-              type="button"
-              class="sf-mono inline-flex items-center gap-1 rounded-md border border-[color:var(--sf-line)] bg-[color:var(--sf-card)] px-1.5 py-0.5 text-[10px] text-[color:var(--sf-muted)] hover:text-[color:var(--sf-cobalt)]"
-              @click="customExpiry = undefined"
-            >
-              <rotate-ccw-icon class="h-2.5 w-2.5" />
-              Reset
-            </button>
-          </div>
-          <div class="px-2.5 pb-2.5">
-            <div
-              v-if="timeline && start !== undefined"
-              class="flex flex-col justify-center gap-1.5 rounded-lg border border-[color:var(--sf-line)] bg-[color:var(--sf-card)] p-2"
-            >
-              <div class="flex h-1.5 w-full overflow-hidden rounded-full bg-[color:var(--sf-well-inset)]">
-                <span
-                  class="bg-[color:var(--sf-cobalt)] transition-all duration-300"
-                  :style="{ width: `${timeline.nowPct}%` }"
-                  title="Current epoch"
-                />
-                <span
-                  class="bg-[color:var(--sf-line-strong)] transition-all duration-300"
-                  :style="{ width: `${timeline.leadPct}%` }"
-                  title="Lead buffer before window opens"
-                />
-                <span
-                  class="transition-all duration-300"
-                  :class="makerLong ? 'bg-[color:var(--sf-bid)]' : 'bg-[color:var(--sf-ask)]'"
-                  :style="{ width: `${timeline.winPct}%` }"
-                  title="Settlement averaging window"
-                />
-              </div>
-              <div class="sf-mono flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[11px]">
-                <span class="text-[color:var(--sf-muted)]">
-                  Now · {{ showBlocks && height ? `#${formatInteger(height)}` : `Ep ${formatInteger(currentEpoch ?? 0)}` }}
-                </span>
-                <span
-                  class="font-semibold"
-                  :class="makerLong ? 'text-[color:var(--sf-bid)]' : 'text-[color:var(--sf-ask)]'"
-                >
-                  {{ formatWindow(terms, showBlocks) }} · {{ timeline.startDate }} → {{ timeline.endDate }}
-                </span>
-              </div>
-            </div>
-          </div>
-        </details>
-
-        <div class="rounded-xl border border-[color:var(--sf-line)] bg-[color:var(--sf-well-inset)] px-2.5 py-1.5">
-          <div class="flex flex-wrap items-baseline justify-between gap-x-2">
-            <span class="sf-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[color:var(--sf-muted)]">
-              You lock to post
-            </span>
-            <div class="flex items-baseline gap-1.5">
-              <span class="sf-serif text-[25px] font-semibold leading-none tracking-[-0.03em] text-[color:var(--sf-ink)]">
-                {{ totalLockLit > 0n ? formatAmount(totalLockLit, 2) : "—" }}
-              </span>
-              <span class="sf-mono text-[11px] font-semibold text-[color:var(--sf-muted)]">LIT</span>
-            </div>
-          </div>
-          <div class="sf-mono text-[10.5px] text-[color:var(--sf-muted)]">
-            Includes {{ formatAmount(SIDE_FEE, 2) }} LIT fee · {{ formatAmount(offerErg + TX_FEE, 4) }} ERG separately
-          </div>
-        </div>
-
-        <div
-          v-if="marginInput && createError"
-          class="flex items-start gap-2 rounded-xl border border-[color:var(--sf-line-ask)] bg-[color:var(--sf-ask-soft)]/60 px-3 py-2 text-[11.5px] text-[color:var(--sf-ask)]"
-          role="status"
-        >
-          <alert-triangle-icon class="mt-0.5 h-3.5 w-3.5 shrink-0" />
-          <span>{{ createError }}</span>
-        </div>
-
-        <button
-          v-if="!wallet.connected"
-          type="button"
-          class="sf-btn-cobalt flex h-9 w-full items-center justify-center gap-2 rounded-lg text-[12.5px]"
-          @click="wallet.connect('nautilus')"
-        >
-          Connect Nautilus to Post Offer
-        </button>
-
-        <button
-          v-else
-          type="submit"
-          class="flex h-9 w-full items-center justify-center gap-2 rounded-lg text-[12.5px] disabled:cursor-not-allowed disabled:opacity-45"
-          :class="makerLong ? 'sf-btn-bid' : 'sf-btn-ask'"
-          :disabled="!createReady || !!createError || busy"
-        >
-          <lock-icon v-if="DISABLE_LITHOS_TX_SIGNING" class="h-4 w-4" />
-          <span>
-            <template v-if="DISABLE_LITHOS_TX_SIGNING">Transaction Signing Disabled</template>
-            <template v-else-if="totalLockLit > 0n">
-              Review Offer · Lock {{ formatAmount(totalLockLit, 2) }} LIT
-            </template>
-            <template v-else>Review Offer</template>
-          </span>
-        </button>
-
-        <details
-          v-if="stake > 0n && parsedStrike"
-          class="group rounded-xl border border-[color:var(--sf-line)] bg-[color:var(--sf-card)]"
-        >
-          <summary class="offer-details-summary px-2.5 py-1.5 text-[11.5px] font-semibold text-[color:var(--sf-ink-2)]">
-            Payout preview
-            <chevron-down-icon class="h-4 w-4 group-open:rotate-180" />
-          </summary>
-          <div class="space-y-2 px-2.5 pb-2.5">
-            <dl class="grid grid-cols-2 gap-x-3 gap-y-2 rounded-xl border border-[color:var(--sf-line)] bg-[color:var(--sf-card)] p-2.5 text-[12px]">
-              <div class="min-w-0">
-                <dt class="text-[color:var(--sf-muted)]">Margin (your stake)</dt>
-                <dd class="sf-mono font-semibold text-[color:var(--sf-ink)]">
-                  {{ stake > 0n ? `${formatAmount(stake, 2)} LIT` : "—" }}
-                </dd>
-              </div>
-              <div class="min-w-0">
-                <dt class="text-[color:var(--sf-muted)]">Fees (not returned)</dt>
-                <dd class="sf-mono font-semibold text-[color:var(--sf-ink-2)]">
-                  {{ formatAmount(SIDE_FEE, 2) }} LIT
-                </dd>
-              </div>
-              <div class="min-w-0">
-                <dt class="text-[color:var(--sf-muted)]">Most you can win</dt>
-                <dd class="sf-mono font-semibold text-[color:var(--sf-bid)]">
-                  {{ stake > 0n ? `+${formatAmount(stake, 2)} LIT` : "—" }}
-                </dd>
-              </div>
-              <div class="min-w-0">
-                <dt class="text-[color:var(--sf-muted)]">Most you can lose</dt>
-                <dd class="sf-mono font-semibold text-[color:var(--sf-ask)]">
-                  {{ totalLockLit > 0n ? `−${formatAmount(totalLockLit, 2)} LIT` : "—" }}
-                </dd>
-              </div>
-            </dl>
-            <forward-payout-preview
-              :terms="terms"
-              :long="makerLong"
-              :reference-difficulty="referenceDifficulty"
-              compact
-            />
-          </div>
-        </details>
-      </div>
-    </form>
-
-    <details class="group sf-terminal-plate overflow-hidden rounded-[20px] rounded-br-[6px]">
-      <summary class="offer-details-summary sf-panel-head gap-2 px-3.5 py-1.5">
-        <span class="sf-display text-[14px] font-bold text-[color:var(--sf-ink)]">
-          Similar offers
-        </span>
-        <span class="flex items-center gap-2 text-[color:var(--sf-muted)]">
-          <span v-if="offerLive" class="sf-mono text-[10.5px]">
-            {{ similarOffers.length }} shown
-          </span>
-          <chevron-down-icon class="h-4 w-4 shrink-0 group-open:rotate-180" />
-        </span>
-      </summary>
-
-      <div v-if="similarOffers.length" class="divide-y divide-[color:var(--sf-line)] text-[12px]">
-        <div
-          class="sf-mono grid grid-cols-[minmax(50px,0.8fr)_minmax(0,1.6fr)_minmax(48px,0.8fr)_minmax(52px,0.8fr)] gap-2 bg-[color:var(--sf-well-inset)] px-4 py-1.5 text-[9.5px] font-semibold uppercase tracking-[0.08em] text-[color:var(--sf-muted)]"
-        >
-          <span>Maker</span>
-          <span>Window</span>
-          <span class="text-right">Strike</span>
-          <span class="text-right">Margin</span>
-        </div>
-        <div
-          v-for="{ offer } in similarOffers"
-          :key="offer.box.boxId"
-          class="grid grid-cols-[minmax(50px,0.8fr)_minmax(0,1.6fr)_minmax(48px,0.8fr)_minmax(52px,0.8fr)] items-center gap-2 px-4 py-2 transition-colors hover:bg-[color:var(--sf-well-soft)]"
-        >
-          <span
-            class="sf-mono text-[11px] font-bold"
-            :class="offer.makerLong ? 'text-[color:var(--sf-bid)]' : 'text-[color:var(--sf-ask)]'"
-          >
-            {{ offer.makerLong ? "▲ Long" : "▼ Short" }}
-          </span>
-          <span class="sf-mono truncate text-[11.5px] text-[color:var(--sf-ink-2)]">
-            {{ formatWindow(offer.terms, showBlocks) }}
-          </span>
-          <span
-            class="sf-mono text-right font-semibold"
-            :class="
-              isMoreCompetitive(offer)
-                ? 'text-[color:var(--sf-cobalt)]'
-                : 'text-[color:var(--sf-ink)]'
-            "
-            :title="
-              isMoreCompetitive(offer)
-                ? 'More attractive strike for takers on your side — fills ahead of yours'
-                : undefined
-            "
-          >
-            {{ formatDifficulty(offer.terms.strike, 2) }}
-          </span>
-          <span class="sf-mono text-right text-[11.5px] text-[color:var(--sf-muted)]">
-            {{ formatLitCompact(margin(offer.terms), 0) }} LIT
-          </span>
-        </div>
-      </div>
-      <p v-else class="px-4 py-4 text-[12px] text-[color:var(--sf-muted)]">
-        {{
-          offerLive
-            ? "No fillable offers with this length starting within 3 epochs — yours would lead this window."
-            : "Waiting for live offers from Hergmes."
-        }}
-      </p>
-
-      <p
-        v-if="similarOffers.length"
-        class="border-t border-[color:var(--sf-line)] bg-[color:var(--sf-well-soft)]/30 px-4 py-2 text-[11px] text-[color:var(--sf-muted)]"
+  <form
+    class="df-surface offer-form"
+    :class="long ? 'long' : 'short'"
+    aria-labelledby="ticket-heading"
+    novalidate
+    @submit.prevent="submit"
+  >
+    <span class="tone-wash" aria-hidden="true" />
+    <div class="ticket-head flex items-center justify-between">
+      <h2 id="ticket-heading" class="sf-display">New offer</h2>
+      <button
+        type="button"
+        class="reset"
+        aria-label="Reset offer"
+        title="Reset offer"
+        @click="reset"
       >
-        Same-side strikes highlighted in blue suit takers better than yours and fill first.
+        <rotate-ccw-icon size="16" />
+      </button>
+    </div>
+    <div class="sides" role="group" aria-label="Your side">
+      <button type="button" :aria-pressed="long" @click="long = true">
+        <arrow-up-right-icon size="19" /> Long
+      </button>
+      <button type="button" :aria-pressed="!long" @click="long = false">
+        <arrow-down-right-icon size="19" /> Short
+      </button>
+    </div>
+    <p class="side-hint">
+      {{ long ? "Long" : "Short" }} gains <b>{{ long ? "above" : "below" }}</b> the strike, before
+      fees.
+    </p>
+
+    <fieldset>
+      <div class="field-title">
+        <span>Contract length</span>
+        <span class="label-sm">{{
+          length >= 1 && length <= MAX_WINDOW
+            ? "~" + formatSpanBlocks(length * EPOCH_LENGTH)
+            : "1–120 epochs"
+        }}</span>
+      </div>
+      <div class="presets" role="group" aria-label="Contract length in epochs">
+        <button
+          v-for="n in STANDARD_WINDOWS"
+          :key="n"
+          type="button"
+          :aria-pressed="preset === n"
+          :aria-label="`${n} ${n === 1 ? 'epoch' : 'epochs'}`"
+          @click="preset = n"
+        >
+          {{ n }} ep
+        </button>
+        <button type="button" :aria-pressed="preset === 'custom'" @click="preset = 'custom'">
+          Custom
+        </button>
+      </div>
+    </fieldset>
+    <div v-if="preset === 'custom'" class="field-pair">
+      <label
+        >Start epoch
+        <input
+          v-model.number="start"
+          type="number"
+          inputmode="numeric"
+          :min="earliest"
+          :max="latest"
+          step="1"
+        />
+      </label>
+      <label
+        >Epochs
+        <input
+          v-model.number="customLength"
+          type="number"
+          inputmode="numeric"
+          min="1"
+          :max="MAX_WINDOW"
+          step="1"
+        />
+      </label>
+    </div>
+
+    <div class="schedule">
+      <div class="field-title">
+        <span>Est. dates</span>
+        <span v-if="start && dates(start) !== '—'" class="label-sm"
+          >{{ showBlocks ? "Blocks" : length === 1 ? "Epoch" : "Epochs" }}
+          {{ formatWindow(terms, showBlocks) }}</span
+        >
+      </div>
+      <label v-if="preset !== 'custom'" class="well">
+        <calendar-icon size="16" />
+        <select
+          v-model.number="start"
+          aria-label="Estimated contract dates"
+          :disabled="!starts.length"
+        >
+          <option v-if="!starts.length" :value="0">Waiting for chain…</option>
+          <option v-for="s in starts" :key="s" :value="s">{{ dates(s) }}</option>
+        </select>
+        <chevron-down-icon size="16" />
+      </label>
+      <div v-else class="custom-dates">{{ dates(start) }}</div>
+    </div>
+
+    <div class="field-pair">
+      <div>
+        <label for="df-strike-input">Strike difficulty</label>
+        <div class="well">
+          <input
+            id="df-strike-input"
+            ref="strikeField"
+            v-model.trim="strikeInput"
+            placeholder="62.5"
+            type="text"
+            inputmode="decimal"
+            spellcheck="false"
+            maxlength="25"
+            autocomplete="off"
+            @input="edited = true"
+          />
+          <span v-if="!explicitUnit" title="Trillions">T</span>
+        </div>
+        <div class="quick">
+          <button
+            type="button"
+            :disabled="!referenceDifficulty"
+            @click="setStrike(referenceDifficulty)"
+          >
+            Now
+          </button>
+          <button
+            type="button"
+            :disabled="!average"
+            :title="`Trailing ${length}-epoch average`"
+            @click="setStrike(average)"
+          >
+            MA {{ length }}
+          </button>
+          <div class="next-wrap" :class="{ flashed: nextTipFlash }">
+            <button
+              type="button"
+              :disabled="!next"
+              :aria-label="
+                next && nextConfidence
+                  ? `Use next epoch’s difficulty as the strike (${nextConfidence.label} confidence, ${nextConfidence.pct}% of epoch complete)`
+                  : 'Use next epoch’s difficulty as the strike'
+              "
+              @click="useNextStrike"
+            >
+              Next
+            </button>
+            <div v-if="next && nextConfidence" class="next-tip sf-popover" role="tooltip">
+              <span class="tip-title">Next epoch {{ next.exact ? "final" : "estimate" }}</span>
+              <span class="conf-pill" :class="`conf-${nextConfidence.level}`">
+                <i />{{ nextConfidence.label }} · {{ nextConfidence.pct }}%
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div>
+        <label for="df-margin-input">Your margin</label>
+        <div class="well">
+          <input
+            id="df-margin-input"
+            v-model.trim="marginInput"
+            type="text"
+            inputmode="decimal"
+            placeholder="0"
+            autocomplete="off"
+            maxlength="24"
+          />
+          <span>LIT</span>
+        </div>
+        <div class="quick">
+          <button
+            v-for="amount in ['100', '500', '1000']"
+            :key="amount"
+            type="button"
+            @click="marginInput = amount"
+          >
+            {{ formatInteger(Number(amount)) }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <details v-if="height && cutoff >= height + 2 && start <= latest" class="deadline">
+      <summary>
+        Offer expires
+        <span>~{{ formatSpanBlocks(expiry - height) }} <chevron-down-icon size="14" /></span>
+      </summary>
+      <label
+        >Last fill block
+        <input
+          v-model.number="customExpiry"
+          type="number"
+          inputmode="numeric"
+          :placeholder="String(expiry)"
+          :min="height + 2"
+          :max="cutoff"
+        />
+      </label>
+      <p>
+        Block {{ formatInteger(height + 2) }} to {{ formatInteger(cutoff) }}. Cancel an unfilled
+        offer in your portfolio to unlock the funds.
       </p>
+      <button type="button" class="default-expiry" @click="customExpiry = undefined">
+        Use default expiry
+      </button>
     </details>
-  </div>
+    <div v-if="height && error" class="error" role="alert">{{ error }}</div>
+    <details v-else-if="example !== null" class="preview">
+      <summary>
+        <span>If the average is 5% above strike</span>
+        <span :style="{ color: example >= 0 ? 'var(--sf-bid)' : 'var(--sf-ask)' }"
+          >{{ formatAmountSigned(example) }} LIT <chevron-down-icon size="14"
+        /></span>
+      </summary>
+      <forward-payout-preview
+        :terms="terms"
+        :long="long"
+        :reference-difficulty="referenceDifficulty"
+        :initial-move="5"
+        :show-scenarios="false"
+        compact
+      />
+    </details>
+    <div class="total">
+      <div class="field-title">
+        <span>Total to lock</span
+        ><strong>{{ stake ? formatAmount(sideLit(terms)) : "—" }} LIT</strong>
+      </div>
+      <p>
+        Includes {{ formatAmount(SIDE_FEE) }} LIT fee if filled ·
+        {{ formatAmount(POSITION_ERG / 2n + TX_FEE) }} ERG separately
+      </p>
+    </div>
+    <button
+      class="submit"
+      :class="long ? 'sf-btn-bid' : 'sf-btn-ask'"
+      type="submit"
+      :disabled="DISABLE_LITHOS_TX_SIGNING || (wallet.connected && (!height || !ready || !!error))"
+    >
+      {{
+        DISABLE_LITHOS_TX_SIGNING
+          ? "Signing disabled"
+          : !wallet.connected
+            ? "Connect wallet"
+            : !ready
+              ? "Waiting for market…"
+              : long
+                ? "Review long offer"
+                : "Review short offer"
+      }}
+      <arrow-right-icon size="17" />
+    </button>
+  </form>
 </template>
 
 <style scoped>
-.offer-details-summary {
+.offer-form {
+  position: relative;
+  min-width: 0;
+  isolation: isolate;
+  padding: 16px var(--inset) var(--inset);
+  border-radius: 26px 8px 26px 26px;
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+}
+.offer-form::before,
+.tone-wash {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  z-index: -1;
+  pointer-events: none;
+  transition: opacity 0.36s var(--sf-ease);
+}
+.offer-form::before {
+  background:
+    linear-gradient(90deg, transparent 8%, rgba(var(--sf-bid-rgb), 0.65) 55%, transparent 94%) top /
+      100% 2px no-repeat,
+    radial-gradient(ellipse 85% 200px at 90% -10%, var(--sf-bid-soft), transparent);
+}
+.tone-wash {
+  opacity: 0;
+  background:
+    linear-gradient(90deg, transparent 8%, rgba(var(--sf-ask-rgb), 0.68) 55%, transparent 94%) top /
+      100% 2px no-repeat,
+    radial-gradient(ellipse 85% 200px at 90% -10%, var(--sf-ask-soft), transparent);
+}
+.offer-form.short::before {
+  opacity: 0;
+}
+.offer-form.short .tone-wash {
+  opacity: 1;
+}
+.long {
+  --tone: var(--sf-bid);
+  --soft: var(--sf-bid-soft);
+  --edge: var(--sf-line-bid);
+  --glow: var(--sf-bid-glow);
+  --df-spot-rgb: var(--sf-bid-rgb);
+  --df-hover-border: var(--sf-line-bid);
+}
+.short {
+  --tone: var(--sf-ask);
+  --soft: var(--sf-ask-soft);
+  --edge: var(--sf-line-ask);
+  --glow: var(--sf-ask-glow);
+  --df-spot-rgb: var(--sf-ask-rgb);
+  --df-hover-border: var(--sf-line-ask);
+}
+h2 {
+  font-size: 21px;
+  font-weight: 650;
+}
+.reset {
+  width: 32px;
+  height: 32px;
+  display: grid;
+  place-items: center;
+  color: var(--sf-muted);
+  border-radius: 9px;
+}
+.reset:hover {
+  background: var(--sf-well);
+  color: var(--sf-ink);
+  transform: rotate(-22deg);
+}
+.sides,
+.field-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.sides {
+  position: relative;
+  isolation: isolate;
+  gap: 6px;
+  background: var(--sf-well-soft);
+  padding: 4px;
+  border-radius: 14px;
+}
+.sides::before {
+  content: "";
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  left: 4px;
+  width: calc(50% - 7px);
+  border-radius: 11px;
+  pointer-events: none;
+  z-index: 0;
+  background-color: color-mix(in srgb, var(--soft) 52%, var(--sf-card));
+  border: 1px solid var(--edge);
+  box-shadow:
+    var(--sf-rim-top),
+    0 6px 18px -8px var(--glow),
+    var(--sf-shadow-card);
+  transition:
+    transform 0.28s var(--sf-spring),
+    background-color 0.24s var(--sf-ease),
+    border-color 0.24s var(--sf-ease),
+    box-shadow 0.24s var(--sf-ease);
+}
+.short .sides::before {
+  transform: translateX(calc(100% + 6px));
+}
+.sides button,
+.submit {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 40px;
+  border-radius: 11px;
+  font: 650 15px var(--sf-font-display);
+  border: 1px solid transparent;
+}
+.sides button {
+  position: relative;
+  z-index: 1;
+  color: var(--sf-muted);
+}
+.sides button svg {
+  transition: transform 0.22s var(--sf-ease);
+}
+.sides button[aria-pressed="true"] {
+  color: var(--tone);
+}
+.sides button:first-child:hover {
+  color: var(--sf-bid);
+}
+.sides button:first-child:hover svg {
+  transform: translate(1.5px, -1.5px);
+}
+.sides button:last-child:hover {
+  color: var(--sf-ask);
+}
+.sides button:last-child:hover svg {
+  transform: translate(1.5px, 1.5px);
+}
+.side-hint {
+  margin-top: -6px;
+  font-size: 12px;
+  color: var(--sf-muted);
+  line-height: 1.5;
+}
+.side-hint b {
+  color: var(--tone);
+}
+.field-title,
+summary,
+summary span {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  cursor: pointer;
-  list-style: none;
+  gap: 6px;
+  flex-wrap: wrap;
 }
-
-.offer-details-summary::-webkit-details-marker {
+.field-title,
+label,
+summary {
+  font-weight: 600;
+  font-size: 12.5px;
+  color: var(--sf-ink-2);
+}
+label,
+.schedule,
+fieldset,
+.field-pair > * {
+  min-width: 0;
+}
+.presets,
+.quick {
+  display: flex;
+  gap: 5px;
+  margin-top: 6px;
+}
+.presets button,
+.quick button {
+  font-size: 12px;
+  min-height: 34px;
+  flex: auto;
+  border-radius: 9px;
+  background: var(--sf-well-soft);
+  border: 1px solid transparent;
+  color: var(--sf-ink-2);
+  font-weight: 550;
+}
+.presets button:hover,
+.quick button:hover:not(:disabled),
+.presets button[aria-pressed="true"] {
+  color: var(--sf-cobalt);
+  background: var(--sf-cobalt-soft);
+  border-color: var(--sf-line-cobalt);
+}
+.quick {
+  gap: 3px;
+  margin-top: 3px;
+}
+.quick button {
+  min-height: 26px;
+  font-size: 11px;
+  background: none;
+  color: var(--sf-muted);
+  border-radius: 7px;
+}
+.next-wrap {
+  position: relative;
+  display: flex;
+  flex: auto;
+}
+.next-wrap button {
+  width: 100%;
+}
+.next-tip {
+  position: absolute;
+  bottom: calc(100% + 7px);
+  left: 50%;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 9px;
+  border-radius: 10px;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  transform: translate(-50%, 4px) scale(0.96);
+  transition:
+    opacity 0.18s var(--sf-ease),
+    transform 0.2s var(--sf-spring);
+}
+.next-wrap:hover .next-tip,
+.next-wrap.flashed .next-tip,
+.next-wrap:has(button:focus-visible) .next-tip {
+  opacity: 1;
+  transform: translate(-50%, 0) scale(1);
+}
+.tip-title {
+  font-size: 10.5px;
+  font-weight: 550;
+  color: var(--sf-muted);
+  line-height: 1.2;
+}
+.conf-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1.5px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 650;
+  line-height: 1.35;
+  color: var(--conf);
+  background: color-mix(in srgb, var(--conf) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--conf) 36%, transparent);
+}
+.conf-pill i {
+  width: 5.5px;
+  height: 5.5px;
+  border-radius: 999px;
+  background: var(--conf);
+  flex-shrink: 0;
+}
+.conf-weak {
+  --conf: var(--sf-danger);
+}
+.conf-medium {
+  --conf: #a16207;
+}
+:global(:root[data-theme="dark"] .conf-medium) {
+  --conf: #facc15;
+}
+.conf-strong,
+.conf-final {
+  --conf: var(--sf-bid);
+}
+.well,
+input[type="number"] {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  border: 1px solid var(--sf-line-strong);
+  border-radius: 11px;
+  margin-top: 6px;
+  background: var(--sf-well-soft);
+  box-shadow: var(--sf-well-shadow);
+  padding: 0 11px;
+  min-height: 42px;
+  color: var(--sf-muted);
+  transition:
+    border-color 0.18s,
+    box-shadow 0.18s;
+}
+.well:hover,
+.well:focus-within,
+input[type="number"]:focus-visible {
+  border-color: var(--sf-line-cobalt);
+  box-shadow: 0 0 0 3px var(--sf-cobalt-soft);
+}
+input,
+select {
+  width: 100%;
+  min-width: 0;
+  background: none;
+  color: var(--sf-ink);
+  font-size: 16px;
+  font-weight: 600;
+  height: 40px;
+  font-variant-numeric: tabular-nums;
+}
+input[type="number"] {
+  color: var(--sf-ink);
+}
+select {
+  appearance: none;
+  font-size: 13px;
+  cursor: pointer;
+  padding: 0 30px 0 37px;
+}
+.well:has(select) {
+  position: relative;
+  padding: 0;
+}
+.well svg {
+  position: absolute;
+  pointer-events: none;
+  left: 12px;
+}
+.well svg:last-child {
+  left: auto;
+  right: 10px;
+}
+option {
+  background: var(--sf-card);
+}
+.custom-dates {
+  margin-top: 4px;
+}
+details {
+  font-size: 12px;
+  color: var(--sf-muted);
+}
+summary {
+  list-style: none;
+  cursor: pointer;
+  min-height: 30px;
+}
+summary::-webkit-details-marker {
   display: none;
 }
-
-.side-tile {
-  border: 1px solid var(--sf-line);
-  background: var(--sf-well-inset);
-  box-shadow: var(--sf-well-shadow);
-  transition:
-    border-color 0.22s var(--sf-ease),
-    background-color 0.22s var(--sf-ease),
-    box-shadow 0.24s var(--sf-ease),
-    transform 0.22s var(--sf-ease);
+summary:hover {
+  color: var(--sf-cobalt);
 }
-
-.side-tile:hover {
-  transform: translateY(-1px);
-  border-color: var(--sf-line-strong);
+summary svg {
+  transition: transform 0.22s;
 }
-
-.side-tile.is-selected.tone-bid {
-  background: var(--sf-card);
-  border-color: var(--sf-line-bid);
-  box-shadow:
-    var(--sf-rim-top),
-    0 10px 26px -14px var(--sf-bid-glow);
+details[open] summary svg {
+  transform: rotate(180deg);
 }
-
-.side-tile.is-selected.tone-ask {
-  background: var(--sf-card);
-  border-color: var(--sf-line-ask);
-  box-shadow:
-    var(--sf-rim-top),
-    0 10px 26px -14px var(--sf-ask-glow);
+.deadline {
+  margin-top: -7px;
+}
+.deadline summary span {
+  color: var(--sf-muted);
+}
+.deadline p {
+  margin-top: 6px;
+}
+.default-expiry {
+  color: var(--sf-cobalt);
+  margin-top: 6px;
+}
+.preview {
+  background: var(--sf-well-soft);
+  border-radius: 12px 12px 5px 12px;
+  padding: 6px 12px;
+  margin-top: -5px;
+}
+.preview summary {
+  font-size: 12px;
+  font-weight: 500;
+}
+.preview summary span:last-child {
+  font-weight: 650;
+}
+.preview[open] summary {
+  margin-bottom: 12px;
+}
+.total {
+  border-top: 1px solid var(--sf-line);
+  padding-top: 10px;
+}
+.total strong {
+  font: 600 22px/1.2 var(--sf-font-serif);
+  color: var(--sf-ink);
+  letter-spacing: -0.025em;
+}
+.total p {
+  font-size: 11.5px;
+  color: var(--sf-muted);
+  margin-top: 3px;
+}
+.submit {
+  height: 45px;
+  border-radius: 14px 14px 6px 14px;
+  font-size: 14px;
+}
+.submit svg {
+  transition: transform 0.25s;
+}
+.submit:hover:not(:disabled) svg {
+  transform: translateX(3px);
+}
+.error {
+  font-size: 12px;
+  color: var(--sf-danger);
+}
+@media (max-width: 980px) {
+  .offer-form {
+    gap: 14px;
+    padding-top: 13px;
+  }
+  .offer-form::before {
+    background: radial-gradient(ellipse 85% 200px at 90% -10%, var(--sf-bid-soft), transparent);
+  }
+  .tone-wash {
+    background: radial-gradient(ellipse 85% 200px at 90% -10%, var(--sf-ask-soft), transparent);
+  }
+  .ticket-head {
+    display: contents;
+  }
+  .ticket-head h2 {
+    display: none;
+  }
+  .sides {
+    margin-right: 47px;
+  }
+  .reset {
+    position: absolute;
+    top: 17px;
+    right: var(--inset);
+    width: 40px;
+    height: 40px;
+  }
+  .quick button {
+    min-height: 34px;
+  }
+  .presets button {
+    min-height: 39px;
+  }
+  .deadline summary {
+    min-height: 38px;
+  }
+  select {
+    font-size: 14px;
+  }
+}
+@media (min-width: 981px) and (max-height: 850px) {
+  .offer-form {
+    gap: 10px;
+    padding-block: 12px 16px;
+  }
+  .side-hint {
+    margin-top: -4px;
+  }
+  .total {
+    padding-top: 8px;
+  }
+}
+@media (max-width: 400px) {
+  .offer-form {
+    padding-inline: 13px;
+  }
+  .field-pair {
+    gap: 9px;
+  }
+  .quick button {
+    font-size: 10.5px;
+  }
+  .presets button {
+    font-size: 11.5px;
+  }
+  select {
+    font-size: 12px;
+  }
 }
 </style>

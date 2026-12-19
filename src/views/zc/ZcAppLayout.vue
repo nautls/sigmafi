@@ -10,7 +10,7 @@ import {
 } from "@zhuowenli/vue-feather-icons";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import MarketCoin from "@/components/MarketCoin.vue";
+import ZcAppNav from "./components/ZcAppNav.vue";
 import SigmaFiMark from "@/components/SigmaFiMark.vue";
 import ThemeToggle from "@/components/ThemeToggle.vue";
 import ZcKyaModal from "@/components/ZcKyaModal.vue";
@@ -30,13 +30,12 @@ import {
   zcApi,
   ZcDataSource
 } from "@/services/zcApi";
-import { useLithosStore, useUIStore, useWalletStore, useZcStore } from "@/stories";
-import { ZcMarket, ZcSearchHit } from "@/types/zc";
+import { useUIStore, useWalletStore, useZcStore } from "@/stories";
+import { ZcSearchHit } from "@/types/zc";
 import { shortenString } from "@/utils";
-import { formatApr, formatNumber, SIGUSD_TOKEN_ID } from "@/utils/zcMath";
+import { formatApr, formatCompact, formatNumber, SIGUSD_TOKEN_ID } from "@/utils/zcMath";
 
 const zc = useZcStore();
-const lithos = useLithosStore();
 const wallet = useWalletStore();
 const ui = useUIStore();
 const route = useRoute();
@@ -288,6 +287,11 @@ const ergBalance = computed(() => {
   return decimalize(raw, { decimals: ERG_DECIMALS, thousandMark: "," });
 });
 
+const smallBalance = computed(() => {
+  const erg = Number(ergBalance.value.replaceAll(",", ""));
+  return erg > 0 && erg < 0.01 ? "<0.01" : formatCompact(erg);
+});
+
 const walletPendingTooltip = computed(() => {
   if (!wallet.hasPendingTx) return "Connected via Nautilus — click to disconnect";
   const parts: string[] = [];
@@ -365,19 +369,6 @@ const chainTooltip = computed(() => {
 
 const isSingleScreen = computed(() => route.name === "zc-market" || route.name === "zc-studio");
 const isLithos = computed(() => route.name === "zc-lithos" || route.name === "zc-lithos-forwards");
-
-const navItems = [
-  { to: "/app", label: "Yield Curve", name: "zc-market" },
-  { to: "/app/market", label: "Market", name: "zc-listings" },
-  { to: "/app/studio", label: "Studio", name: "zc-studio" },
-  { to: "/app/auctions", label: "Auctions", name: "zc-auctions" },
-  { to: "/app/lithos", label: "Lithos", name: "zc-lithos" },
-  { to: "/app/portfolio", label: "Portfolio", name: "zc-portfolio" }
-];
-const lithosNavItems = [
-  { name: "zc-lithos", label: "Collateral Market" },
-  { name: "zc-lithos-forwards", label: "Difficulty Forwards" }
-];
 </script>
 
 <template>
@@ -411,17 +402,18 @@ const lithosNavItems = [
     <!-- Floating Frosted Capsule App Bar (matches LandingHeader.vue) -->
     <header ref="headerRef" class="sticky top-0 z-40 shrink-0 px-3 pt-2.5 sm:px-4">
       <div
-        class="sf-header app-capsule relative mx-auto flex min-h-[52px] max-w-[1680px] flex-wrap items-center justify-between gap-2 rounded-2xl border border-[color:var(--sf-line-strong)] px-3 py-1.5 backdrop-blur-xl sm:px-4"
+        class="sf-header app-capsule relative mx-auto flex min-h-[52px] max-w-[1680px] items-center justify-between gap-2 rounded-2xl border border-[color:var(--sf-line-strong)] px-2 py-1.5 backdrop-blur-xl sm:px-4"
       >
         <!-- Left: Brand + Primary Nav + Global '/' Lookup -->
-        <div class="flex items-center gap-2.5 lg:gap-3">
+        <div class="brand-group flex min-w-0 items-center gap-1 sm:gap-2.5">
           <router-link
             to="/"
+            aria-label="SigmaFi home"
             class="group inline-flex h-8 shrink-0 items-center gap-2 rounded-full transition-opacity hover:opacity-90"
           >
             <sigma-fi-mark :size="26" />
             <span
-              class="sf-serif inline-flex translate-y-[0.5px] items-center text-[19px] font-semibold leading-none tracking-tight text-[color:var(--sf-ink)]"
+              class="brand-name sf-serif inline-flex translate-y-[0.5px] items-center text-[19px] font-semibold leading-none tracking-tight text-[color:var(--sf-ink)]"
             >
               SigmaFi
             </span>
@@ -429,55 +421,20 @@ const lithosNavItems = [
 
           <span
             v-if="DISABLE_V2_TX_SIGNING"
-            class="sf-mono inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-2 text-[10px] font-semibold uppercase tracking-[0.08em] text-amber-600 dark:text-amber-300"
+            class="preview-mark sf-mono inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-2 text-[10px] font-semibold uppercase tracking-[0.08em] text-amber-600 dark:text-amber-300"
             :title="V2_TX_SIGNING_DISABLED_MESSAGE"
           >
             <lock-icon class="h-2.5 w-2.5 shrink-0" />
             <span>Preview</span>
           </span>
 
-          <span class="hidden h-4 w-px bg-[color:var(--sf-line)] md:block" aria-hidden="true" />
-
-          <nav class="hidden items-center gap-0.5 md:flex" aria-label="SigmaFi V2">
-            <router-link
-              v-for="item in navItems"
-              :key="item.name"
-              :to="item.to"
-              class="nav-pill inline-flex h-8 items-center gap-1.5 rounded-full px-2.5 text-[12.5px] font-medium whitespace-nowrap transition-all"
-              :class="
-                (item.name === 'zc-lithos' ? isLithos : route.name === item.name)
-                  ? 'is-active text-[color:var(--sf-ink)]'
-                  : 'text-[color:var(--sf-muted)] hover:bg-[color:var(--sf-well-soft)] hover:text-[color:var(--sf-ink)]'
-              "
-            >
-              <span>{{ item.label }}</span>
-              <span
-                v-if="item.name === 'zc-auctions' && zc.auctionsCount > 0"
-                class="sf-mono rounded-[4px] bg-[color:var(--sf-cobalt-soft)] px-1.5 py-[1px] text-[10px] font-semibold text-[color:var(--sf-cobalt)]"
-              >
-                {{ zc.auctionsCount }}
-              </span>
-              <span
-                v-else-if="item.name === 'zc-lithos' && lithos.claimableCount > 0"
-                class="sf-mono rounded-[4px] bg-[color:var(--sf-bid-soft)] px-1.5 py-[1px] text-[10px] font-semibold text-[color:var(--sf-bid)]"
-                :title="`${lithos.claimableCount} matured Lithos coinbase${lithos.claimableCount === 1 ? '' : 's'} ready to claim`"
-              >
-                {{ lithos.claimableCount }}
-              </span>
-              <span
-                v-else-if="item.name === 'zc-portfolio' && zc.portfolio.attentionCount > 0"
-                class="sf-mono rounded-[4px] bg-[color:var(--sf-warn-soft)] px-1.5 py-[1px] text-[10px] font-semibold text-[color:var(--sf-warn)]"
-                :title="`${zc.portfolio.attentionCount} position${zc.portfolio.attentionCount === 1 ? '' : 's'} need attention`"
-              >
-                {{ zc.portfolio.attentionCount }}
-              </span>
-            </router-link>
-          </nav>
+          <span class="brand-line h-4 w-px bg-[color:var(--sf-line)]" aria-hidden="true" />
+          <zc-app-nav />
 
           <!-- Compact Expandable Search / Box Lookup ('/' hotkey) -->
-          <div class="search-shell relative hidden sm:block">
+          <div class="search-shell relative hidden min-w-0 sm:block">
             <div
-              class="sf-input-well search-box flex h-8 items-center gap-1.5 rounded-xl px-2.5 transition-all duration-200"
+              class="sf-input-well search-box flex h-8 max-w-full items-center gap-1.5 rounded-xl px-2.5 transition-all duration-200"
               :class="searchFocused ? 'w-56 lg:w-64' : 'w-36 lg:w-40 xl:w-44'"
             >
               <search-icon
@@ -560,48 +517,8 @@ const lithosNavItems = [
           </div>
         </div>
 
-        <!-- Right: Market + Unit + Chain Feed + V1 + Theme + Nautilus -->
-        <div class="flex items-center gap-1.5 sm:gap-2">
-          <!-- Market Switch -->
-          <div class="sf-seg" role="tablist" aria-label="Active market">
-            <button
-              v-for="m in (['ERG', 'SigUSD'] as ZcMarket[])"
-              :key="m"
-              type="button"
-              role="tab"
-              :aria-selected="zc.activeMarket === m"
-              class="sf-seg-btn px-2.5 py-1 text-[11.5px]"
-              :class="zc.activeMarket === m ? 'is-active tone-cobalt' : ''"
-              @click="zc.setActiveMarket(m)"
-            >
-              <market-coin :market="m" :size="15" bare />
-              <span>{{ m }}</span>
-            </button>
-          </div>
-
-          <!-- Duration Unit (d / blk) -->
-          <div class="sf-seg hidden sm:inline-flex" role="group" aria-label="Duration display unit">
-            <button
-              type="button"
-              :aria-pressed="zc.durationUnit === 'days'"
-              title="Show durations in days and dates"
-              class="sf-seg-btn sf-mono px-2 py-1 text-[11px]"
-              :class="zc.durationUnit === 'days' ? 'is-active' : ''"
-              @click="zc.setDurationUnit('days')"
-            >
-              Days
-            </button>
-            <button
-              type="button"
-              :aria-pressed="zc.durationUnit === 'blocks'"
-              title="Show durations in blocks and heights"
-              class="sf-seg-btn sf-mono px-2 py-1 text-[11px]"
-              :class="zc.durationUnit === 'blocks' ? 'is-active' : ''"
-              @click="zc.setDurationUnit('blocks')"
-            >
-              Blk
-            </button>
-          </div>
+        <!-- Chain feed, version, theme and wallet -->
+        <div class="header-actions flex items-center gap-1 sm:gap-2">
 
           <!-- Demo / Mock Data Toggle (commented out for now; uncomment to preview mock Auctions/Portfolio/Bonds)
           <button
@@ -632,7 +549,8 @@ const lithosNavItems = [
           <div ref="feedRef" class="relative" @keydown.esc="feedOpen = false">
             <button
               type="button"
-              class="sf-mono inline-flex h-8 items-center gap-2 rounded-xl border border-[color:var(--sf-line)] bg-[color:var(--sf-card)] px-2.5 text-[11px] text-[color:var(--sf-ink-2)] transition-all hover:border-[color:var(--sf-line-cobalt)]"
+              class="feed-trigger sf-mono inline-flex h-8 items-center gap-2 rounded-xl border border-[color:var(--sf-line)] bg-[color:var(--sf-card)] px-2.5 text-[11px] text-[color:var(--sf-ink-2)] transition-all hover:border-[color:var(--sf-line-cobalt)]"
+              aria-label="Blockchain feed settings"
               :title="chainTooltip"
               :aria-expanded="feedOpen"
               @click="toggleFeedPopover"
@@ -655,7 +573,7 @@ const lithosNavItems = [
             <transition name="sf-pop">
               <div
                 v-if="feedOpen"
-                class="sf-popover fixed inset-x-4 top-[66px] z-50 rounded-2xl p-4 sm:absolute sm:inset-x-auto sm:right-0 sm:top-[calc(100%+10px)] sm:w-[360px]"
+                class="feed-panel sf-popover absolute right-0 top-[calc(100%+10px)] z-50 max-h-[calc(100dvh-90px)] w-[360px] overflow-y-auto rounded-2xl p-4 max-sm:fixed max-sm:inset-x-0 max-sm:w-auto"
               >
                 <div class="flex items-center justify-between pb-3">
                   <span
@@ -865,8 +783,9 @@ const lithosNavItems = [
           <button
             v-else
             type="button"
-            class="sf-mono inline-flex h-8 items-center gap-2 rounded-full border border-[color:var(--sf-line-cobalt)] bg-[color:var(--sf-cobalt-soft)] px-3 text-[11.5px] font-semibold text-[color:var(--sf-cobalt)] transition-all hover:brightness-110"
-            :title="walletPendingTooltip"
+            class="wallet-button sf-mono inline-flex h-8 min-w-0 items-center gap-2 rounded-full border border-[color:var(--sf-line-cobalt)] bg-[color:var(--sf-cobalt-soft)] px-3 text-[11.5px] font-semibold text-[color:var(--sf-cobalt)] transition-all hover:brightness-110"
+            :title="`${ergBalance} ERG · ${walletPendingTooltip}`"
+            :aria-label="`${ergBalance} ERG. ${walletPendingTooltip}`"
             @click="wallet.disconnect()"
           >
             <span
@@ -874,80 +793,20 @@ const lithosNavItems = [
               class="sf-live-dot is-warn"
               aria-label="Pending mempool transaction"
             />
-            <span>{{ ergBalance }} ERG</span>
-            <span class="hidden opacity-75 sm:inline">
+            <span class="full-balance">{{ ergBalance }} ERG</span>
+            <span class="compact-balance">{{ smallBalance }} ERG</span>
+            <span class="wallet-address hidden opacity-75 sm:inline">
               {{ shortenString(wallet.changeAddress, 9) }}
             </span>
           </button>
         </div>
       </div>
-
-      <!-- Mobile Sub-Nav -->
-      <nav
-        class="mx-auto mt-1.5 flex max-w-[1680px] items-center gap-1 overflow-x-auto rounded-xl border border-[color:var(--sf-line)] bg-[color:var(--sf-card-glass)] px-2 py-1 backdrop-blur-md md:hidden"
-        aria-label="Mobile navigation"
-      >
-        <router-link
-          v-for="item in navItems"
-          :key="item.name"
-          :to="item.to"
-          class="inline-flex h-7 items-center gap-1.5 rounded-full px-3 text-[12px] font-medium whitespace-nowrap"
-          :class="
-            (item.name === 'zc-lithos' ? isLithos : route.name === item.name)
-              ? 'bg-[color:var(--sf-seg-active)] text-[color:var(--sf-ink)] shadow-sm'
-              : 'text-[color:var(--sf-muted)]'
-          "
-        >
-          <span>{{ item.label }}</span>
-          <span
-            v-if="item.name === 'zc-auctions' && zc.auctionsCount > 0"
-            class="sf-mono rounded bg-[color:var(--sf-cobalt-soft)] px-1 text-[10px] text-[color:var(--sf-cobalt)]"
-          >
-            {{ zc.auctionsCount }}
-          </span>
-          <span
-            v-else-if="item.name === 'zc-lithos' && lithos.claimableCount > 0"
-            class="sf-mono rounded bg-[color:var(--sf-bid-soft)] px-1 text-[10px] text-[color:var(--sf-bid)]"
-          >
-            {{ lithos.claimableCount }}
-          </span>
-          <span
-            v-else-if="item.name === 'zc-portfolio' && zc.portfolio.attentionCount > 0"
-            class="sf-mono rounded bg-[color:var(--sf-warn-soft)] px-1 text-[10px] text-[color:var(--sf-warn)]"
-          >
-            {{ zc.portfolio.attentionCount }}
-          </span>
-        </router-link>
-      </nav>
     </header>
 
     <main
       class="relative z-10 mx-auto flex w-full max-w-[1680px] flex-1 flex-col px-3 pt-2.5 pb-3 sm:px-4"
       :class="isSingleScreen ? 'ratebook-main-lock' : 'py-5'"
     >
-      <nav
-        v-if="route.name === 'zc-lithos'"
-        class="mx-auto mb-3.5 flex w-full max-w-[1440px] flex-wrap items-center justify-between gap-2"
-        aria-label="Lithos markets"
-      >
-        <div class="sf-seg inline-flex items-center rounded-[12px] p-[3px]">
-          <router-link
-            v-for="item in lithosNavItems"
-            :key="item.name"
-            :to="{ name: item.name }"
-            class="sf-seg-btn rounded-[9px] px-3.5 py-1.5 text-[12.5px] font-semibold"
-            :class="route.name === item.name ? 'is-active tone-cobalt' : ''"
-          >
-            <span>{{ item.label }}</span>
-            <span
-              v-if="item.name === 'zc-lithos' && lithos.claimableCount > 0"
-              class="sf-mono rounded-[5px] bg-[color:var(--sf-bid-soft)] px-1.5 py-[1px] text-[10px] font-bold text-[color:var(--sf-bid)]"
-            >
-              {{ lithos.claimableCount }}
-            </span>
-          </router-link>
-        </div>
-      </nav>
       <router-view />
     </main>
 
@@ -985,12 +844,60 @@ const lithosNavItems = [
   );
 }
 
-.nav-pill.is-active {
-  background: var(--sf-seg-active);
-  box-shadow:
-    var(--sf-rim-top),
-    0 1px 4px rgba(10, 16, 32, 0.14),
-    0 0 0 1px var(--sf-seg-active-ring);
+.brand-group {
+  container: navspace / inline-size;
+  flex: 1;
+}
+.feed-panel {
+  background: var(--sf-card);
+}
+.compact-balance {
+  display: none;
+}
+.wallet-button {
+  white-space: nowrap;
+}
+@container navspace (width < 930px) {
+  .brand-line {
+    display: none;
+  }
+}
+@container navspace (930px <= width < 1000px) {
+  .brand-name {
+    display: none;
+  }
+}
+@container navspace (width < 1120px) {
+  .preview-mark span {
+    display: none;
+  }
+}
+@container navspace (width < 170px) {
+  .brand-name {
+    display: none;
+  }
+}
+@media (max-width: 1560px) {
+  .feed-trigger > span:not(.sf-live-dot),
+  .wallet-address {
+    display: none;
+  }
+}
+@media (max-width: 639px) {
+  .full-balance {
+    display: none;
+  }
+  .compact-balance {
+    display: inline;
+  }
+  .feed-trigger {
+    gap: 5px;
+    padding-inline: 7px;
+  }
+  .wallet-button {
+    gap: 5px;
+    padding-inline: 9px;
+  }
 }
 
 .app-contours {

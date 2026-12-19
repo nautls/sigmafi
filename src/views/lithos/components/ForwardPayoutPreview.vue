@@ -52,11 +52,19 @@ watch(
 
 const SCENARIOS = [-20, -10, -5, 5, 10, 20] as const;
 const SPAN = 0.3;
-const SVG_W = 600;
-const SVG_H = computed(() => (props.compact ? 168 : 196));
+const SVG_W = ref(480);
+const SVG_H = computed(() => (SVG_W.value < 350 ? 144 : props.compact ? 168 : 196));
 const PAD = { t: 18, r: 16, b: 26, l: 54 };
 
 const svgRef = ref<SVGSVGElement | null>(null);
+watch(svgRef, (svg, _, cleanup) => {
+  if (!svg) return;
+  const observer = new ResizeObserver(([entry]) => {
+    if (entry.contentRect.width > 0) SVG_W.value = entry.contentRect.width;
+  });
+  observer.observe(svg);
+  cleanup(() => observer.disconnect());
+});
 const hoveredMove = ref<number | null>(null);
 const uid = Math.random().toString(36).slice(2, 8);
 
@@ -101,7 +109,7 @@ const chart = computed(() => {
   const cap = stake.value;
   if (cap <= 0n) return null;
   const H = SVG_H.value;
-  const innerW = SVG_W - PAD.l - PAD.r;
+  const innerW = SVG_W.value - PAD.l - PAD.r;
   const innerH = H - PAD.t - PAD.b;
   const top = Number(cap) * 1.16;
   const x = (mv: number) => PAD.l + ((mv + SPAN) / (2 * SPAN)) * innerW;
@@ -138,7 +146,7 @@ function onSvgMove(ev: PointerEvent) {
   if (!c || !svg) return;
   const rect = svg.getBoundingClientRect();
   if (rect.width <= 0) return;
-  const vx = ((ev.clientX - rect.left) / rect.width) * SVG_W;
+  const vx = ((ev.clientX - rect.left) / rect.width) * SVG_W.value;
   const frac = ((vx - PAD.l) / c.innerW) * 2 * SPAN - SPAN;
   if (frac >= -SPAN && frac <= SPAN) {
     hoveredMove.value = frac;
@@ -169,11 +177,10 @@ const cursorPoint = computed(() => {
   };
 });
 
-const tooltipLeftPct = computed(() => {
+const tooltipLeft = computed(() => {
   const pt = cursorPoint.value;
   if (!pt) return "50%";
-  const pct = (pt.x / SVG_W) * 100;
-  return `${Math.min(64, Math.max(4, pct - 14))}%`;
+  return `${Math.max(4, Math.min(SVG_W.value - 172, pt.x - 86))}px`;
 });
 
 function markerColor(tone: PayoutMarker["tone"]) {
@@ -187,18 +194,21 @@ function markerColor(tone: PayoutMarker["tone"]) {
 <template>
   <div class="space-y-3">
     <!-- Top Live Readout -->
-    <div class="flex flex-wrap items-baseline justify-between gap-2 text-[12px]">
-      <span class="text-[color:var(--sf-muted)]">
+    <div class="grid grid-cols-[minmax(0,1fr)_auto] items-end gap-x-3 gap-y-0.5 text-[12px]">
+      <span class="truncate text-[11px] text-[color:var(--sf-muted)]">
         Window average vs strike
-        <strong class="sf-mono ml-1 text-[color:var(--sf-ink)]">
+      </span>
+      <span class="text-right text-[11px] text-[color:var(--sf-muted)]">Returned</span>
+      <div class="sf-mono flex items-baseline gap-1.5 whitespace-nowrap">
+        <strong class="font-semibold text-[color:var(--sf-ink)]">
           {{ formatMove(activeMovePct / 100, 1) }}
         </strong>
-        <span v-if="activeDifficulty" class="sf-mono ml-1 text-[11px] text-[color:var(--sf-dim)]">
+        <span v-if="activeDifficulty" class="text-[11px] text-[color:var(--sf-dim)]">
           ({{ formatDifficulty(activeDifficulty, 2) }})
         </span>
-      </span>
-      <span class="sf-mono font-semibold text-[color:var(--sf-ink)]">
-        {{ formatAmount(activeReturn, 2) }} LIT returned
+      </div>
+      <span class="sf-mono whitespace-nowrap text-right font-semibold text-[color:var(--sf-ink)]">
+        {{ formatAmount(activeReturn, 2) }} LIT
       </span>
     </div>
 
@@ -256,7 +266,7 @@ function markerColor(tone: PayoutMarker["tone"]) {
             :y="tick.y + 3.2"
             text-anchor="end"
             fill="var(--sf-muted)"
-            font-size="9.5"
+            font-size="10.5"
             class="sf-mono"
           >
             {{ tick.label }}
@@ -357,13 +367,13 @@ function markerColor(tone: PayoutMarker["tone"]) {
 
         <!-- X-Axis Ticks -->
         <text
-          v-for="mv in [-0.3, -0.2, -0.1, 0, 0.1, 0.2, 0.3]"
+          v-for="mv in SVG_W < 360 ? [-0.2, 0, 0.2] : [-0.3, -0.2, -0.1, 0, 0.1, 0.2, 0.3]"
           :key="mv"
           :x="chart.x(mv)"
           :y="chart.H - 8"
           text-anchor="middle"
           fill="var(--sf-muted)"
-          font-size="9.5"
+          font-size="10.5"
           class="sf-mono"
         >
           {{ mv === 0 ? "strike" : formatMove(mv, 0) }}
@@ -375,7 +385,7 @@ function markerColor(tone: PayoutMarker["tone"]) {
         <div
           v-if="hoveredMove !== null"
           class="sf-popover pointer-events-none absolute top-2 z-20 min-w-[172px] rounded-xl px-2.5 py-1.5 text-[10.5px]"
-          :style="{ left: tooltipLeftPct }"
+          :style="{ left: tooltipLeft }"
         >
           <div class="sf-mono font-semibold text-[color:var(--sf-ink)]">
             Mean {{ formatMove(hoveredMove, 1) }} vs strike
@@ -414,9 +424,9 @@ function markerColor(tone: PayoutMarker["tone"]) {
         :aria-valuetext="formatMove(move / 100, 0)"
       />
       <div class="sf-mono flex justify-between text-[10px] text-[color:var(--sf-dim)]">
-        <span>−30% (cap)</span>
+        <span>−30%</span>
         <span>Strike (0%)</span>
-        <span>+30% (cap)</span>
+        <span>+30%</span>
       </div>
     </div>
 

@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import {
+  ArrowDownRightIcon,
+  ArrowUpRightIcon,
   ChevronDownIcon,
   ExternalLinkIcon,
-  RotateCcwIcon
+  SlidersIcon
 } from "@zhuowenli/vue-feather-icons";
 import { computed, ref, watch } from "vue";
 import {
@@ -11,62 +13,50 @@ import {
   epochStart,
   estimateHeightDate,
   formatAmount,
-  formatAmountSigned,
   formatDifficulty,
-  formatEpochsCount,
   formatInteger,
-  formatLitCompact,
   formatMove,
   formatShortDate,
   formatSpanBlocks,
-  formatStartsIn,
   formatWindow,
-  parseLit,
-  perPercentLit
+  parseLit
 } from "../forwardFormat";
-import ForwardPayoutPreview from "./ForwardPayoutPreview.vue";
-import ForwardStrikeLadder, { StrikeLadderBin } from "./ForwardStrikeLadder.vue";
+import ForwardStrikeLadder, { type StrikeLadderBin } from "./ForwardStrikeLadder.vue";
 import {
-  EPOCH_LENGTH,
+  type DifficultyPoint,
+  type ForwardOffer,
+  type ForwardWindow,
   lastFillHeight,
   margin,
-  payout,
-  POSITION_ERG,
-  SIDE_FEE,
-  sideLit,
-  TX_FEE,
+  trailingDifficultyAverages,
   windowEnd
 } from "@/services/lithos/forwards";
-import type { ForwardOffer } from "@/services/lithos/forwards";
 import { boxUrlFor } from "@/utils";
-import ZcSelect, { ZcSelectOption } from "@/views/zc/components/ZcSelect.vue";
 
-export interface OfferBookRow {
+interface OfferBookRow {
   offer: ForwardOffer;
   pending: boolean;
   mine: boolean;
   issue?: string;
 }
-
 const props = defineProps<{
   rows: readonly OfferBookRow[];
+  history: DifficultyPoint[];
   live: boolean;
-  connected: boolean;
   canFill: boolean;
   canCancel: boolean;
   blocks: boolean;
   height?: number;
-  currentEpoch: number | null;
+  selectedWindow: ForwardWindow;
   referenceDifficulty: bigint | null;
+  showBook: boolean;
 }>();
-
 const emit = defineEmits<{
   fill: [offer: ForwardOffer];
   cancel: [offer: ForwardOffer];
   "open-create": [];
 }>();
 
-// ─── Strike Ladder Bins (-20% to +20% in 2% steps + open ends) ───────────────
 const BIN_STEP = 0.02;
 const BIN_EDGE = 0.2;
 
@@ -92,143 +82,67 @@ function binOf(move: number): number {
   return BASE_BINS.findIndex((b) => move >= b.from && move < b.to);
 }
 
-// ─── Filter & Sort Presets (matches customWebDocs) ───────────────────────────
-const LENGTH_FILTERS = [
-  { id: "any", label: "Any", hint: "All window lengths", test: () => true },
-  { id: "short", label: "< 1.5d", hint: "1–7 epochs (128–896 blocks)", test: (l: number) => l < 8 },
-  {
-    id: "mid",
-    label: "1.5–7d",
-    hint: "8–39 epochs (1,024–4,992 blocks)",
-    test: (l: number) => l >= 8 && l < 40
-  },
-  { id: "long", label: "> 7d", hint: "40+ epochs (5,120+ blocks)", test: (l: number) => l >= 40 }
-] as const;
-
-const START_FILTERS = [
-  { id: "any", label: "Any", hint: "Any start time", test: () => true },
-  {
-    id: "soon",
-    label: "< 1.5d",
-    hint: "Within 8 epochs (~1,024 blocks)",
-    test: (e: number) => e <= 8
-  },
-  {
-    id: "mid",
-    label: "< 1 wk",
-    hint: "Within 40 epochs (~5,120 blocks)",
-    test: (e: number) => e <= 40
-  },
-  { id: "far", label: "> 1 wk", hint: "More than 40 epochs away", test: (e: number) => e > 40 }
-] as const;
-
-type SortKey = "window" | "implied" | "margin" | "expiry";
-
-const SORT_OPTIONS: readonly ZcSelectOption[] = [
-  { value: "window", label: "Window start", shortLabel: "Window" },
-  { value: "implied", label: "Strike vs now", shortLabel: "Strike" },
-  { value: "margin", label: "Margin size", shortLabel: "Margin" },
-  { value: "expiry", label: "Fill deadline", shortLabel: "Fill by" }
-];
-
-const PAGE_SIZE_OPTIONS: readonly ZcSelectOption[] = [
-  { value: 3, label: "3 rows" },
-  { value: 5, label: "5 rows" },
-  { value: 10, label: "10 rows" },
-  { value: 25, label: "25 rows" },
-  { value: 50, label: "50 rows" }
-];
-
-const side = ref<"all" | "long" | "short">("all");
-const duration = ref<(typeof LENGTH_FILTERS)[number]["id"]>("any");
-const starts = ref<(typeof START_FILTERS)[number]["id"]>("any");
+const side = ref("All");
+const exactWindow = ref(false);
+const hideMine = ref(false);
+const allStates = ref(false);
 const minMargin = ref("");
 const maxMargin = ref("");
-const hideMine = ref(false);
-const fillableOnly = ref(true);
-const selectedBin = ref<number | null>(null);
-const sort = ref<SortKey>("window");
-const descending = ref(false);
-const pageSize = ref(3);
-const showFilters = ref(false);
-const showLadder = ref(false);
+const sort = ref("start");
 const page = ref(0);
-const expandedId = ref<string | null>(null);
-
-function fillBy(offer: ForwardOffer) {
-  return Math.min(offer.expiry, lastFillHeight(offer.terms.start));
-}
-
-const enrichedRows = computed(() =>
-  props.rows.map((row) => {
-    const implied = props.referenceDifficulty
-      ? difficultyMove(row.offer.terms.strike, props.referenceDifficulty)
-      : null;
-    const takerLong = !row.offer.makerLong;
-    const startsIn =
-      props.currentEpoch === null ? null : row.offer.terms.start - props.currentEpoch;
-    const stake = margin(row.offer.terms);
-    const deadline = fillBy(row.offer);
-    const takerLitNeeded = (() => {
-      const net = 2n * sideLit(row.offer.terms) - row.offer.lit;
-      return net > 0n ? net : 0n;
-    })();
-    const takerErgNeeded = (() => {
-      const net = POSITION_ERG + TX_FEE - row.offer.box.value;
-      return net > 0n ? net : 0n;
-    })();
-    const pnlAtNow = (() => {
-      if (!props.referenceDifficulty) return null;
-      const sum = props.referenceDifficulty * BigInt(row.offer.terms.length);
-      const longShift = payout(row.offer.terms, sum);
-      return takerLong ? longShift : -longShift;
-    })();
-    return {
-      ...row,
-      takerLong,
-      implied,
-      startsIn,
-      stake,
-      deadline,
-      takerLitNeeded,
-      takerErgNeeded,
-      pnlAtNow,
-      binIndex: implied === null ? -1 : binOf(implied)
-    };
-  })
-);
-
-// Prefiltered (everything except strike bin and side, so ladder visualizes the filtered depth)
-const prefilteredForLadder = computed(() => {
-  const floor = parseLit(minMargin.value);
-  const cap = parseLit(maxMargin.value);
-  const lenTest = LENGTH_FILTERS.find((l) => l.id === duration.value)!.test;
-  const startTest = START_FILTERS.find((s) => s.id === starts.value)!.test;
-
-  return enrichedRows.value.filter((r) => {
-    if (fillableOnly.value && (r.issue || r.pending)) return false;
-    if (hideMine.value && r.mine) return false;
-    if (!lenTest(r.offer.terms.length)) return false;
-    if (starts.value !== "any" && (r.startsIn === null || !startTest(r.startsIn))) return false;
-    if (floor !== null && r.stake < floor) return false;
-    if (cap !== null && r.stake > cap) return false;
-    return true;
-  });
+const filters = ref(false);
+const expanded = ref<string | null>(null);
+const lastExpanded = ref<string | null>(null);
+const selectedBin = ref<number | null>(null);
+const pageSize = 5;
+watch(expanded, (id) => {
+  if (id) lastExpanded.value = id;
 });
 
+const filteredBase = computed(() => {
+  const min = parseLit(minMargin.value);
+  const max = parseLit(maxMargin.value);
+  const window = props.selectedWindow;
+  return props.rows.flatMap((row) => {
+    const { offer, issue, mine, pending } = row;
+    const { terms } = offer;
+    const size = margin(terms);
+    if (
+      (!allStates.value && (issue || pending)) ||
+      (mine && hideMine.value) ||
+      (min !== null && size < min) ||
+      (max !== null && size > max) ||
+      (exactWindow.value && (terms.start !== window.start || terms.length !== window.length))
+    )
+      return [];
+    const delta = props.referenceDifficulty
+      ? difficultyMove(terms.strike, props.referenceDifficulty)
+      : null;
+    return [
+      {
+        ...row,
+        size,
+        delta,
+        takerLong: !offer.makerLong,
+        deadline: Math.min(offer.expiry, lastFillHeight(terms.start)),
+        binIndex: delta === null ? -1 : binOf(delta)
+      }
+    ];
+  });
+});
 const ladderBins = computed<StrikeLadderBin[]>(() =>
   BASE_BINS.map((b, idx) => {
     let longMargin = 0n;
     let shortMargin = 0n;
     let longCount = 0;
     let shortCount = 0;
-    for (const r of prefilteredForLadder.value) {
+    for (const r of filteredBase.value) {
       if (r.binIndex !== idx) continue;
       if (r.takerLong) {
-        longMargin += r.stake;
+        longMargin += r.size;
         longCount++;
       } else {
-        shortMargin += r.stake;
+        shortMargin += r.size;
         shortCount++;
       }
     }
@@ -242,835 +156,661 @@ const ladderBins = computed<StrikeLadderBin[]>(() =>
   })
 );
 
-const filtered = computed(() => {
-  const list = prefilteredForLadder.value.filter((r) => {
-    if (side.value === "long" && !r.takerLong) return false;
-    if (side.value === "short" && r.takerLong) return false;
-    if (selectedBin.value !== null && r.binIndex !== selectedBin.value) return false;
-    return true;
-  });
-
-  return [...list].sort((a, b) => {
-    let cmp = 0;
-    if (sort.value === "window") {
-      cmp =
-        a.offer.terms.start * 1000 +
-        a.offer.terms.length -
-        (b.offer.terms.start * 1000 + b.offer.terms.length);
-    } else if (sort.value === "implied") {
-      cmp = (a.implied ?? 0) - (b.implied ?? 0);
-    } else if (sort.value === "margin") {
-      cmp = a.stake < b.stake ? -1 : a.stake > b.stake ? 1 : 0;
-    } else {
-      cmp = a.deadline - b.deadline;
-    }
-    return descending.value ? -cmp : cmp;
-  });
-});
-
-const pages = computed(() => Math.max(1, Math.ceil(filtered.value.length / pageSize.value)));
+const filtered = computed(() =>
+  filteredBase.value
+    .filter(
+      (row) =>
+        (side.value === "All" || row.takerLong === (side.value === "Long")) &&
+        (selectedBin.value === null || row.binIndex === selectedBin.value)
+    )
+    .sort((a, b) => {
+      if (sort.value === "margin") return Number(b.size - a.size);
+      if (sort.value === "expiry") return a.deadline - b.deadline;
+      if (sort.value === "strike") return Number(a.offer.terms.strike - b.offer.terms.strike);
+      return (
+        a.offer.terms.start - b.offer.terms.start ||
+        a.offer.terms.length - b.offer.terms.length ||
+        Number(a.offer.terms.strike - b.offer.terms.strike)
+      );
+    })
+);
+const pages = computed(() => Math.max(1, Math.ceil(filtered.value.length / pageSize)));
 const visible = computed(() =>
-  filtered.value.slice(page.value * pageSize.value, (page.value + 1) * pageSize.value)
+  filtered.value.slice(page.value * pageSize, (page.value + 1) * pageSize)
 );
-
-const hasActiveFilters = computed(
+// Compare the selected offer against an equally long history, even for custom dates.
+const comparison = computed(() => {
+  const id = expanded.value ?? lastExpanded.value;
+  if (!id) return null;
+  const row = visible.value.find(({ offer }) => offer.box.boxId === id);
+  if (!row) return null;
+  const { length, strike } = row.offer.terms;
+  const mean = trailingDifficultyAverages(props.history, length).at(-1)?.difficulty;
+  return mean ? { id, mean, delta: difficultyMove(mean, strike) } : null;
+});
+const active = computed(
   () =>
-    side.value !== "all" ||
-    duration.value !== "any" ||
-    starts.value !== "any" ||
-    minMargin.value !== "" ||
-    maxMargin.value !== "" ||
+    exactWindow.value ||
     hideMine.value ||
-    !fillableOnly.value ||
-    selectedBin.value !== null
+    allStates.value ||
+    minMargin.value ||
+    maxMargin.value ||
+    selectedBin.value !== null ||
+    sort.value !== "start"
 );
-
-function resetFilters() {
-  side.value = "all";
-  duration.value = "any";
-  starts.value = "any";
-  minMargin.value = "";
-  maxMargin.value = "";
-  hideMine.value = false;
-  fillableOnly.value = true;
-  selectedBin.value = null;
-}
-
 watch(
-  [side, duration, starts, minMargin, maxMargin, hideMine, fillableOnly, selectedBin, sort, descending, pageSize],
+  [
+    side,
+    exactWindow,
+    hideMine,
+    allStates,
+    minMargin,
+    maxMargin,
+    sort,
+    selectedBin,
+    () => props.selectedWindow
+  ],
   () => {
     page.value = 0;
+    expanded.value = null;
   }
 );
-watch(pages, (count) => {
-  page.value = Math.min(page.value, count - 1);
-});
-
-function toggleSide(next: "long" | "short") {
-  side.value = side.value === next ? "all" : next;
+watch(pages, (n) => (page.value = Math.min(n - 1, page.value)));
+function reset() {
+  side.value = "All";
+  exactWindow.value = hideMine.value = allStates.value = false;
+  minMargin.value = maxMargin.value = "";
+  selectedBin.value = null;
+  sort.value = "start";
 }
-
-function toggleExpand(boxId: string) {
-  expandedId.value = expandedId.value === boxId ? null : boxId;
+function date(h: number) {
+  return props.height ? formatShortDate(estimateHeightDate(h, props.height)) : "—";
 }
-
-function windowStripLeadPct(offer: ForwardOffer): number {
-  const lead = props.currentEpoch === null ? 2 : Math.max(1, offer.terms.start - props.currentEpoch);
-  const total = lead + offer.terms.length;
-  return Math.max(6, Math.min(92, (lead / total) * 100));
-}
-
-function isFavorable(implied: number | null, takerLong: boolean): boolean {
-  if (implied === null) return false;
-  return takerLong ? implied < 0 : implied > 0;
-}
-
-function windowDatesText(offer: ForwardOffer): string {
-  if (!props.height) return formatWindow(offer.terms, props.blocks);
-  const startDate = estimateHeightDate(epochStart(offer.terms.start), props.height);
-  const endDate = estimateHeightDate(epochEnd(windowEnd(offer.terms)), props.height);
-  return `${formatShortDate(startDate)} → ${formatShortDate(endDate)}`;
+function endDate(terms: ForwardWindow) {
+  if (!props.height) return "—";
+  const d = estimateHeightDate(epochEnd(windowEnd(terms)), props.height);
+  return d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
 }
 </script>
 
 <template>
-  <section
-    class="offer-book sf-terminal-plate overflow-hidden rounded-[22px] rounded-tl-[6px]"
-    aria-label="Order book"
-  >
-    <!-- Panel Header + Interactive Side Legend Pills -->
-    <div class="sf-panel-head flex flex-wrap items-center justify-between gap-x-2.5 gap-y-1.5 px-3.5 py-1.5">
-      <div>
-        <div class="flex items-baseline gap-2.5">
-          <h2 class="sf-display text-[17px] font-bold text-[color:var(--sf-ink)]">Order Book</h2>
-          <span v-if="live" class="sf-mono text-[11px] text-[color:var(--sf-muted)]">
-            {{ formatInteger(filtered.length) }} of {{ formatInteger(rows.length) }}
-            {{ rows.length === 1 ? "offer" : "offers" }}
-          </span>
-        </div>
-      </div>
-
-      <div class="flex flex-wrap items-center gap-2">
-        <div class="sf-seg" role="group" aria-label="Filter by taker side">
-          <button
-            type="button"
-            class="sf-seg-btn px-2.5 py-1 text-[11px]"
-            :class="side === 'long' ? 'is-active tone-bid' : side === 'all' ? '' : 'opacity-60'"
-            :aria-pressed="side === 'long'"
-            @click="toggleSide('long')"
-          >
-            <span class="h-2 w-2 rounded-full bg-[color:var(--sf-bid)]" aria-hidden="true" />
-            <span>You go long</span>
-          </button>
-          <button
-            type="button"
-            class="sf-seg-btn px-2.5 py-1 text-[11px]"
-            :class="side === 'short' ? 'is-active tone-ask' : side === 'all' ? '' : 'opacity-60'"
-            :aria-pressed="side === 'short'"
-            @click="toggleSide('short')"
-          >
-            <span class="h-2 w-2 rounded-full bg-[color:var(--sf-ask)]" aria-hidden="true" />
-            <span>You go short</span>
-          </button>
-        </div>
-
-        <button
-          v-if="prefilteredForLadder.length && referenceDifficulty"
-          type="button"
-          class="sf-btn-outline inline-flex h-8 items-center gap-1.5 rounded-[10px] px-2.5 text-[11px]"
-          :aria-expanded="showLadder"
-          @click="showLadder = !showLadder"
-        >
-          Strike ladder
-          <chevron-down-icon class="h-3.5 w-3.5" :class="{ 'rotate-180': showLadder }" />
-        </button>
-        <button
-          type="button"
-          class="sf-btn-outline inline-flex h-8 items-center gap-1.5 rounded-[10px] px-2.5 text-[11px]"
-          :aria-expanded="showFilters"
-          aria-controls="forward-book-filters"
-          @click="showFilters = !showFilters"
-        >
-          Filters & sort
-          <chevron-down-icon class="h-3.5 w-3.5" :class="{ 'rotate-180': showFilters }" />
-        </button>
-
-        <button
-          v-if="hasActiveFilters"
-          type="button"
-          class="sf-mono inline-flex h-8 items-center gap-1 rounded-[10px] border border-[color:var(--sf-line)] bg-[color:var(--sf-well-inset)] px-2.5 text-[11px] font-semibold text-[color:var(--sf-muted)] transition-colors hover:border-[color:var(--sf-line-cobalt)] hover:text-[color:var(--sf-cobalt)]"
-          @click="resetFilters"
-        >
-          <rotate-ccw-icon class="h-3 w-3" />
-          <span>Reset</span>
-        </button>
-      </div>
-    </div>
-
+  <header class="book-head" :class="{ 'positions-only': !showBook }">
     <slot />
-
-    <div
-      v-if="showLadder && prefilteredForLadder.length && referenceDifficulty"
-      class="border-b border-[color:var(--sf-line)] px-4 py-3"
-    >
-      <forward-strike-ladder
-        :bins="ladderBins"
-        :show-long="side !== 'short'"
-        :show-short="side !== 'long'"
-        :selected="selectedBin"
-        :reference-difficulty="referenceDifficulty"
-        @select="selectedBin = $event"
-      />
-    </div>
-
-    <!-- Filter Toolbar -->
-    <div
-      v-show="showFilters"
-      id="forward-book-filters"
-      class="flex flex-wrap items-end gap-x-3 gap-y-2.5 border-b border-[color:var(--sf-line)] bg-[color:var(--sf-well-soft)]/35 px-4 py-3"
-    >
-      <!-- Window Length -->
-      <div class="space-y-1">
-        <div class="sf-mono text-[9.5px] font-semibold uppercase tracking-[0.09em] text-[color:var(--sf-muted)]">
-          Window length
-        </div>
-        <div class="sf-seg" role="group" aria-label="Filter by window length">
-          <button
-            v-for="item in LENGTH_FILTERS"
-            :key="item.id"
-            type="button"
-            :title="item.hint"
-            class="sf-seg-btn sf-mono px-2 py-1 text-[11px]"
-            :class="duration === item.id ? 'is-active tone-cobalt' : ''"
-            :aria-pressed="duration === item.id"
-            @click="duration = item.id"
-          >
-            {{ item.label }}
-          </button>
-        </div>
-      </div>
-
-      <!-- Starts Within -->
-      <div class="space-y-1">
-        <div class="sf-mono text-[9.5px] font-semibold uppercase tracking-[0.09em] text-[color:var(--sf-muted)]">
-          Starts within
-        </div>
-        <div class="sf-seg" role="group" aria-label="Filter by window start">
-          <button
-            v-for="item in START_FILTERS"
-            :key="item.id"
-            type="button"
-            :title="item.hint"
-            class="sf-seg-btn sf-mono px-2 py-1 text-[11px]"
-            :class="starts === item.id ? 'is-active tone-cobalt' : ''"
-            :aria-pressed="starts === item.id"
-            @click="starts = item.id"
-          >
-            {{ item.label }}
-          </button>
-        </div>
-      </div>
-
-      <!-- Min / Max Margin LIT -->
-      <div class="flex items-end gap-2">
-        <label class="space-y-1">
-          <span class="sf-mono block text-[9.5px] font-semibold uppercase tracking-[0.09em] text-[color:var(--sf-muted)]">
-            Min margin
-          </span>
-          <span
-            class="sf-input-well flex h-8 w-28 items-center gap-1 rounded-[10px] px-2.5"
-            :data-tone="minMargin && parseLit(minMargin) === null ? 'ask' : 'cobalt'"
-          >
-            <input
-              v-model.trim="minMargin"
-              inputmode="decimal"
-              placeholder="Any"
-              aria-label="Minimum margin in LIT"
-              class="sf-mono w-full min-w-0 bg-transparent text-[11.5px] font-medium text-[color:var(--sf-ink)] placeholder-[color:var(--sf-dim)] outline-none"
-            />
-            <span class="sf-mono text-[10px] font-semibold text-[color:var(--sf-dim)]">LIT</span>
-          </span>
-        </label>
-
-        <label class="space-y-1">
-          <span class="sf-mono block text-[9.5px] font-semibold uppercase tracking-[0.09em] text-[color:var(--sf-muted)]">
-            Max margin
-          </span>
-          <span
-            class="sf-input-well flex h-8 w-28 items-center gap-1 rounded-[10px] px-2.5"
-            :data-tone="maxMargin && parseLit(maxMargin) === null ? 'ask' : 'cobalt'"
-          >
-            <input
-              v-model.trim="maxMargin"
-              inputmode="decimal"
-              placeholder="Any"
-              aria-label="Maximum margin in LIT"
-              class="sf-mono w-full min-w-0 bg-transparent text-[11.5px] font-medium text-[color:var(--sf-ink)] placeholder-[color:var(--sf-dim)] outline-none"
-            />
-            <span class="sf-mono text-[10px] font-semibold text-[color:var(--sf-dim)]">LIT</span>
-          </span>
-        </label>
-      </div>
-
-      <!-- Tactile Switches + Sort Controls -->
-      <div class="ml-auto flex flex-wrap items-center gap-2">
+    <div v-if="showBook" class="book-tools">
+      <div class="side-filter" role="group" aria-label="Side to take">
         <button
-          type="button"
-          :aria-pressed="fillableOnly"
-          class="inline-flex h-8 items-center gap-1.5 rounded-[10px] border px-2.5 text-[11px] font-semibold transition-all"
-          :class="
-            fillableOnly
-              ? 'border-[color:var(--sf-line-bid)] bg-[color:var(--sf-bid-soft)] text-[color:var(--sf-bid)]'
-              : 'border-[color:var(--sf-line)] bg-[color:var(--sf-seg-bg)] text-[color:var(--sf-muted)] hover:text-[color:var(--sf-ink)]'
-          "
-          @click="fillableOnly = !fillableOnly"
+          v-for="s in ['All', 'Long', 'Short']"
+          :key="s"
+          :aria-pressed="side === s"
+          @click="side = s"
         >
-          <span class="sf-switch-track scale-[0.82]" :class="fillableOnly ? 'is-on' : ''">
-            <span class="sf-switch-thumb" />
-          </span>
-          <span>Fillable</span>
+          {{ s }}
         </button>
-
-        <button
-          v-if="connected"
-          type="button"
-          :aria-pressed="hideMine"
-          class="inline-flex h-8 items-center gap-1.5 rounded-[10px] border px-2.5 text-[11px] font-semibold transition-all"
-          :class="
-            hideMine
-              ? 'border-[color:var(--sf-line-cobalt)] bg-[color:var(--sf-cobalt-soft)] text-[color:var(--sf-cobalt)]'
-              : 'border-[color:var(--sf-line)] bg-[color:var(--sf-seg-bg)] text-[color:var(--sf-muted)] hover:text-[color:var(--sf-ink)]'
-          "
-          @click="hideMine = !hideMine"
-        >
-          <span class="sf-switch-track scale-[0.82]" :class="hideMine ? 'is-on' : ''">
-            <span class="sf-switch-thumb" />
-          </span>
-          <span>Hide mine</span>
-        </button>
-
-        <zc-select
-          :model-value="sort"
-          :options="SORT_OPTIONS"
-          prefix="Sort"
-          aria-label="Sort offers"
-          align="right"
-          @update:model-value="sort = $event as SortKey"
-        />
-
-        <button
-          type="button"
-          class="sf-mono inline-flex h-8 items-center rounded-[10px] border border-[color:var(--sf-line)] bg-[color:var(--sf-seg-bg)] px-2.5 text-[11px] font-semibold text-[color:var(--sf-ink-2)] transition-colors hover:border-[color:var(--sf-line-strong)] hover:text-[color:var(--sf-ink)]"
-          :aria-label="descending ? 'Sort descending' : 'Sort ascending'"
-          @click="descending = !descending"
-        >
-          {{ descending ? "↓ Desc" : "↑ Asc" }}
-        </button>
-
-        <zc-select
-          :model-value="pageSize"
-          :options="PAGE_SIZE_OPTIONS"
-          mono
-          aria-label="Rows per page"
-          align="right"
-          @update:model-value="pageSize = Number($event)"
-        />
       </div>
-    </div>
-
-    <!-- Active Strike Bin Pill -->
-    <div
-      v-if="selectedBin !== null"
-      class="flex items-center justify-between gap-2 border-b border-[color:var(--sf-line)] bg-[color:var(--sf-cobalt-soft)]/35 px-4 py-2 text-[11.5px]"
-    >
-      <span class="sf-mono text-[color:var(--sf-cobalt)]">
-        Filtered to strike column: <strong>{{ BASE_BINS[selectedBin].range }}</strong> vs now
-      </span>
       <button
-        type="button"
-        class="sf-mono text-[11px] font-semibold text-[color:var(--sf-cobalt)] hover:underline"
-        @click="selectedBin = null"
+        class="filter"
+        :class="{ active }"
+        :aria-expanded="filters"
+        aria-label="Filter and sort offers"
+        @click="filters = !filters"
       >
-        Clear strike filter
+        <sliders-icon size="15" /><span>Filters</span>
       </button>
     </div>
-
-    <!-- Order Book List & Expandable Fill Drawers -->
-    <div v-if="visible.length" class="divide-y divide-[color:var(--sf-line)]">
-      <!-- Desktop Column Header -->
-      <div
-        class="book-grid sf-mono hidden items-center gap-2 bg-[color:var(--sf-well-inset)] px-3.5 py-1.5 text-[10px] font-semibold uppercase tracking-[0.09em] text-[color:var(--sf-muted)]"
-      >
-        <span>You take</span>
-        <span>Window</span>
-        <span class="text-right">Strike</span>
-        <span class="text-right" title="Each side's stake: the most either can win or lose">
-          Margin
-        </span>
-        <span class="text-right">Fill by</span>
-        <span class="text-right">Action</span>
+  </header>
+  <template v-if="showBook">
+    <div
+      class="collapse"
+      :class="{ open: filters }"
+      :aria-hidden="!filters"
+      :inert="!filters || undefined"
+    >
+      <div class="collapse-inner">
+        <div class="filters">
+          <div class="inputs">
+            <label
+              >Sort by
+              <select v-model="sort">
+                <option value="start">Earliest start</option>
+                <option value="strike">Lowest strike</option>
+                <option value="margin">Largest margin</option>
+                <option value="expiry">Soonest expiry</option>
+              </select>
+            </label>
+            <label
+              >Min LIT <input v-model="minMargin" inputmode="decimal" placeholder="Any" maxlength="22"
+            /></label>
+            <label
+              >Max LIT <input v-model="maxMargin" inputmode="decimal" placeholder="Any" maxlength="22"
+            /></label>
+          </div>
+          <div class="checks">
+            <label><input v-model="exactWindow" type="checkbox" /> Match my dates</label>
+            <label><input v-model="hideMine" type="checkbox" /> Hide mine</label>
+            <label><input v-model="allStates" type="checkbox" /> Include inactive</label>
+            <button @click="reset">Clear filters</button>
+          </div>
+          <details v-if="referenceDifficulty && filteredBase.length">
+            <summary>Margin by strike</summary>
+            <forward-strike-ladder
+              :bins="ladderBins"
+              :show-long="side !== 'Short'"
+              :show-short="side !== 'Long'"
+              :selected="selectedBin"
+              :reference-difficulty="referenceDifficulty"
+              @select="selectedBin = $event"
+            />
+          </details>
+        </div>
       </div>
+    </div>
+    <div v-if="active" class="applied">
+      <span>{{ filtered.length }} matching {{ filtered.length === 1 ? "offer" : "offers" }}</span>
+      <span v-if="exactWindow"
+        >{{ blocks ? "Blocks" : "Epochs" }} {{ formatWindow(selectedWindow, blocks) }}</span
+      >
+      <span v-if="selectedBin !== null">{{ ladderBins[selectedBin].range }} vs now</span>
+      <button @click="reset">Clear filters</button>
+    </div>
 
-      <!-- Rows -->
-      <div v-for="row in visible" :key="row.offer.box.boxId" class="book-entry">
+    <div v-if="visible.length" class="book">
+      <div class="book-grid columns">
+        <span>Contract · est. end</span><span>Strike</span><span>Margin</span><span>Expires in</span
+        ><span>Your side</span>
+      </div>
+      <div
+        v-for="row in visible"
+        :key="row.offer.box.boxId"
+        class="book-row"
+        :class="[
+          row.mine ? 'tone-mine' : row.takerLong ? 'tone-long' : 'tone-short',
+          { expanded: expanded === row.offer.box.boxId }
+        ]"
+      >
+        <div class="book-grid">
+          <button
+            class="contract"
+            :aria-expanded="expanded === row.offer.box.boxId"
+            @click="expanded = expanded === row.offer.box.boxId ? null : row.offer.box.boxId"
+          >
+            <chevron-down-icon size="14" />
+            <span
+              >{{ row.offer.terms.length }} ep · {{ endDate(row.offer.terms) }}
+              <small>{{ blocks ? "Blk" : "Ep" }} {{ formatWindow(row.offer.terms, blocks) }}</small>
+            </span>
+          </button>
+          <div class="strike">
+            <small class="mobile-only">Strike</small>
+            {{ formatDifficulty(row.offer.terms.strike, 3) }}
+            <small v-if="row.delta !== null" class="desktop-only"
+              >{{ formatMove(row.delta, 2) }} vs now</small
+            >
+          </div>
+          <div class="amount">
+            <small class="mobile-only">Margin</small>
+            {{ formatAmount(row.size) }} <span>LIT</span>
+          </div>
+          <span class="expires">
+            <span v-if="row.pending">Pending</span>
+            <span v-else-if="row.issue" :title="row.issue">{{
+              row.issue === "Offer expired." ? "Expired" : "Unavailable"
+            }}</span>
+            <span v-else-if="height"
+              ><span class="mobile-only">Expires in </span>~{{
+                formatSpanBlocks(row.deadline - height)
+              }}</span
+            >
+          </span>
+          <button
+            v-if="row.mine"
+            class="action mine"
+            :disabled="!canCancel || row.pending"
+            @click="emit('cancel', row.offer)"
+          >
+            Cancel
+          </button>
+          <button
+            v-else
+            class="action"
+            :class="row.takerLong ? 'long' : 'short'"
+            :disabled="!canFill || !!row.issue || row.pending"
+            @click="emit('fill', row.offer)"
+          >
+            <arrow-up-right-icon v-if="row.takerLong" size="16" /><arrow-down-right-icon
+              v-else
+              size="16"
+            />
+            {{ row.takerLong ? "Long" : "Short" }}
+          </button>
+        </div>
         <div
-          class="book-grid book-row grid cursor-pointer grid-cols-2 items-center gap-x-2 gap-y-1.5 px-3.5 py-1 text-[12px] transition-colors"
-          :class="[
-            expandedId === row.offer.box.boxId ? 'is-expanded' : '',
-            row.issue || row.pending ? 'opacity-70' : ''
-          ]"
-          role="button"
-          tabindex="0"
-          :aria-expanded="expandedId === row.offer.box.boxId"
-          @click="toggleExpand(row.offer.box.boxId)"
-          @keydown.enter.self.prevent="toggleExpand(row.offer.box.boxId)"
-          @keydown.space.self.prevent="toggleExpand(row.offer.box.boxId)"
+          class="collapse"
+          :class="{ open: expanded === row.offer.box.boxId }"
+          :aria-hidden="expanded !== row.offer.box.boxId"
+          :inert="expanded !== row.offer.box.boxId || undefined"
         >
-          <!-- 1. Taker Side -->
-          <div class="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
-            <span
-              class="sf-mono inline-flex items-center gap-1 rounded-[6px] border px-2 py-0.5 text-[11px] font-bold"
-              :class="
-                row.takerLong
-                  ? 'border-[color:var(--sf-line-bid)] bg-[color:var(--sf-bid-soft)] text-[color:var(--sf-bid)]'
-                  : 'border-[color:var(--sf-line-ask)] bg-[color:var(--sf-ask-soft)] text-[color:var(--sf-ask)]'
-              "
-            >
-              <span aria-hidden="true">{{ row.takerLong ? "▲" : "▼" }}</span>
-              <span>{{ row.takerLong ? "Long" : "Short" }}</span>
-            </span>
-            <span
-              v-if="row.mine"
-              class="sf-mono rounded-[5px] border border-[color:var(--sf-line-cobalt)] bg-[color:var(--sf-cobalt-soft)] px-1.5 py-[1px] text-[9.5px] font-semibold uppercase text-[color:var(--sf-cobalt)]"
-            >
-              Yours
-            </span>
-            <span
-              v-else-if="row.pending"
-              class="sf-mono rounded-[5px] bg-[color:var(--sf-cobalt-soft)] px-1.5 py-[1px] text-[9.5px] font-semibold uppercase text-[color:var(--sf-cobalt)]"
-            >
-              Pending
-            </span>
-          </div>
-
-          <!-- 2. Window + Visual WindowStrip -->
-          <div class="min-w-0">
-            <div class="sf-mono flex flex-wrap items-baseline gap-1.5 font-semibold text-[color:var(--sf-ink)]">
-              <span>{{ formatWindow(row.offer.terms, blocks) }}</span>
-              <span class="text-[10.5px] font-normal text-[color:var(--sf-muted)]">
-                {{ formatEpochsCount(row.offer.terms.length, blocks, true) }}
-              </span>
+          <div class="collapse-inner">
+            <div class="row-info">
+              <p v-if="row.issue || row.pending">
+                {{ row.pending ? "Waiting for confirmation." : row.issue }}
+              </p>
+              <p>
+                Est. dates · {{ date(epochStart(row.offer.terms.start)) }} –
+                {{ date(epochEnd(windowEnd(row.offer.terms))) }}
+              </p>
+              <p>
+                {{ row.mine ? "Your offer" : "You take" }} ·
+                {{ (row.mine ? row.offer.makerLong : row.takerLong) ? "Long" : "Short" }} at
+                {{ formatInteger(row.offer.terms.strike) }} · Fill by block
+                {{ formatInteger(row.deadline) }}
+              </p>
+              <p v-if="comparison?.id === row.offer.box.boxId">
+                {{ row.offer.terms.length }}-epoch moving average ·
+                {{ formatDifficulty(comparison.mean, 3) }} ({{ formatMove(comparison.delta, 2) }} vs
+                strike)
+              </p>
+              <a
+                :href="boxUrlFor(row.offer.box.boxId, row.offer.box.transactionId, 'lithos')"
+                target="_blank"
+                rel="noopener noreferrer"
+                >View on Ergo <external-link-icon size="12"
+              /></a>
             </div>
-            <div class="flex items-center gap-2">
-              <div
-                class="flex h-1 min-w-4 max-w-16 flex-1 overflow-hidden rounded-full bg-[color:var(--sf-well-inset)]"
-                :title="`Window runs ~${formatSpanBlocks(row.offer.terms.length * EPOCH_LENGTH)}`"
-              >
-                <span
-                  class="bg-[color:var(--sf-line-strong)]"
-                  :style="{ width: `${windowStripLeadPct(row.offer)}%` }"
-                />
-                <span
-                  class="flex-1"
-                  :class="row.takerLong ? 'bg-[color:var(--sf-bid)]' : 'bg-[color:var(--sf-ask)]'"
-                />
-              </div>
-              <span class="sf-mono text-[10.5px] text-[color:var(--sf-muted)]">
-                <span class="sr-only">Starts in</span>
-                {{ formatStartsIn(row.offer.terms.start, currentEpoch, height, blocks) }}
-              </span>
-            </div>
-          </div>
-
-          <!-- Strike and relative difficulty -->
-          <div class="sf-mono font-bold text-[color:var(--sf-ink)] book-number">
-            <span class="mobile-label">Strike</span>
-            {{ formatDifficulty(row.offer.terms.strike, 2) }}
-            <div
-              class="sf-mono text-[10.5px] font-semibold leading-tight"
-              :class="
-                row.implied === null
-                  ? 'text-[color:var(--sf-muted)]'
-                  : isFavorable(row.implied, row.takerLong)
-                    ? 'text-[color:var(--sf-bid)]'
-                    : 'text-[color:var(--sf-muted)]'
-              "
-              :title="
-                isFavorable(row.implied, row.takerLong)
-                  ? 'This strike starts favorable for the taker at current difficulty'
-                  : 'Strike relative to current difficulty'
-              "
-            >
-              {{ formatMove(row.implied, 1) }} <span v-if="row.implied !== null">vs now</span>
-            </div>
-          </div>
-
-          <!-- 6. Margin -->
-          <div
-            class="sf-mono font-semibold text-[color:var(--sf-ink)] book-number"
-            :title="`Taker locks ${formatAmount(row.takerLitNeeded, 2)} LIT (margin + ${formatAmount(SIDE_FEE, 2)} LIT fees)`"
-          >
-            <span class="mobile-label">Margin</span>
-            {{ formatLitCompact(row.stake, 1) }}
-            <span class="text-[10.5px] font-normal text-[color:var(--sf-muted)]">LIT</span>
-          </div>
-
-          <!-- 7. Fill By -->
-          <div
-            class="sf-mono text-[11.5px] text-[color:var(--sf-muted)] book-number"
-            :title="`Fill deadline: block ${formatInteger(row.deadline)}`"
-          >
-            <span class="mobile-label">Fill by</span>
-            <template v-if="row.issue">
-              <span class="text-[color:var(--sf-warn)]">
-                {{ row.issue === "Offer expired." ? "Expired" : "Closed" }}
-              </span>
-            </template>
-            <template v-else-if="blocks || !height">
-              #{{ formatInteger(row.deadline) }}
-            </template>
-            <template v-else>
-              ~{{ formatSpanBlocks(Math.max(0, row.deadline - height)) }}
-            </template>
-          </div>
-
-          <!-- 8. Quick Action / Expand Chevron -->
-          <div class="flex items-center justify-end gap-1.5">
-            <button
-              v-if="row.mine && !row.pending"
-              type="button"
-              class="sf-btn-outline rounded-lg px-2.5 py-1 text-[11.5px]"
-              :disabled="!canCancel"
-              @click.stop="emit('cancel', row.offer)"
-            >
-              Cancel
-            </button>
-            <button
-              v-else-if="!row.pending && !row.issue"
-              type="button"
-              class="rounded-lg px-2.5 py-1 text-[11.5px] font-semibold"
-              :class="row.takerLong ? 'sf-btn-bid' : 'sf-btn-ask'"
-              :disabled="!canFill"
-              @click.stop="emit('fill', row.offer)"
-            >
-              {{ connected ? "Fill" : "Preview" }}
-            </button>
-            <span
-              class="grid h-7 w-7 place-items-center rounded-lg text-[color:var(--sf-muted)] transition-transform duration-200"
-              :class="expandedId === row.offer.box.boxId ? 'rotate-180 text-[color:var(--sf-cobalt)]' : ''"
-              aria-hidden="true"
-            >
-              <chevron-down-icon class="h-4 w-4" />
-            </span>
           </div>
         </div>
-
-        <!-- Expandable Inline Fill & Payoff Drawer (matches customWebDocs FillDrawer) -->
-        <transition name="sf-drawer">
-          <div
-            v-if="expandedId === row.offer.box.boxId"
-            class="border-t border-[color:var(--sf-line)] bg-[color:var(--sf-well-inset)]/65 px-4 py-4"
-          >
-            <div class="grid gap-4 min-[1250px]:grid-cols-[1fr_1.15fr]">
-              <!-- Left: Complete Quote Telemetry -->
-              <div class="flex flex-col justify-between gap-3">
-                <div class="space-y-3">
-                  <div class="flex flex-wrap items-center gap-2">
-                    <span
-                      class="sf-mono inline-flex items-center gap-1 rounded-[6px] border px-2 py-0.5 text-[11px] font-bold"
-                      :class="
-                        row.takerLong
-                          ? 'border-[color:var(--sf-line-bid)] bg-[color:var(--sf-bid-soft)] text-[color:var(--sf-bid)]'
-                          : 'border-[color:var(--sf-line-ask)] bg-[color:var(--sf-ask-soft)] text-[color:var(--sf-ask)]'
-                      "
-                    >
-                      {{ row.takerLong ? "▲ You go long" : "▼ You go short" }}
-                    </span>
-                    <span class="text-[12px] text-[color:var(--sf-muted)]">
-                      {{
-                        row.takerLong
-                          ? "Profits when window average finishes above strike."
-                          : "Profits when window average finishes below strike."
-                      }}
-                    </span>
-                  </div>
-
-                  <dl
-                    class="grid grid-cols-2 gap-x-4 gap-y-2 rounded-2xl border border-[color:var(--sf-line)] bg-[color:var(--sf-card)] p-3.5 text-[12px]"
-                  >
-                    <div>
-                      <dt class="text-[10.5px] text-[color:var(--sf-muted)]">Your margin</dt>
-                      <dd class="sf-mono font-semibold text-[color:var(--sf-ink)]">
-                        {{ formatAmount(row.stake, 2) }} LIT
-                      </dd>
-                    </div>
-                    <div>
-                      <dt class="text-[10.5px] text-[color:var(--sf-muted)]">Each 1% move</dt>
-                      <dd class="sf-mono font-semibold text-[color:var(--sf-ink)]">
-                        ±{{ formatAmount(perPercentLit(row.stake), 2) }} LIT
-                      </dd>
-                    </div>
-                    <div>
-                      <dt class="text-[10.5px] text-[color:var(--sf-muted)]">Most you can win</dt>
-                      <dd class="sf-mono font-semibold text-[color:var(--sf-bid)]">
-                        +{{ formatAmount(row.stake, 2) }} LIT
-                      </dd>
-                    </div>
-                    <div>
-                      <dt class="text-[10.5px] text-[color:var(--sf-muted)]">Most you can lose</dt>
-                      <dd class="sf-mono font-semibold text-[color:var(--sf-ask)]">
-                        −{{ formatAmount(row.takerLitNeeded, 2) }} LIT
-                      </dd>
-                    </div>
-                    <div>
-                      <dt class="text-[10.5px] text-[color:var(--sf-muted)]">You lock now</dt>
-                      <dd class="sf-mono font-semibold text-[color:var(--sf-ink)]">
-                        {{ formatAmount(row.takerLitNeeded, 2) }} LIT
-                        <span class="text-[10.5px] font-normal text-[color:var(--sf-muted)]">
-                          · {{ formatAmount(row.takerErgNeeded, 4) }} ERG
-                        </span>
-                      </dd>
-                    </div>
-                    <div>
-                      <dt class="text-[10.5px] text-[color:var(--sf-muted)]">
-                        At today’s difficulty
-                      </dt>
-                      <dd
-                        class="sf-mono font-semibold"
-                        :class="
-                          row.pnlAtNow === null
-                            ? 'text-[color:var(--sf-muted)]'
-                            : row.pnlAtNow >= 0n
-                              ? 'text-[color:var(--sf-bid)]'
-                              : 'text-[color:var(--sf-ask)]'
-                        "
-                      >
-                        {{
-                          row.pnlAtNow === null
-                            ? "—"
-                            : `${formatAmountSigned(row.pnlAtNow, 2)} LIT`
-                        }}
-                      </dd>
-                    </div>
-                    <div class="col-span-2 border-t border-[color:var(--sf-line)] pt-2">
-                      <dt class="text-[10.5px] text-[color:var(--sf-muted)]">Estimated window</dt>
-                      <dd class="sf-mono font-semibold text-[color:var(--sf-ink)]">
-                        {{ windowDatesText(row.offer) }}
-                        <span class="font-normal text-[color:var(--sf-muted)]">
-                          · {{ formatEpochsCount(row.offer.terms.length, blocks) }}
-                        </span>
-                      </dd>
-                    </div>
-                  </dl>
-
-                  <p class="text-[11.5px] leading-relaxed text-[color:var(--sf-muted)]">
-                    On-chain notional is
-                    <span class="sf-mono font-semibold text-[color:var(--sf-ink-2)]">
-                      {{ formatAmount(row.offer.terms.notional, 0) }} LIT
-                    </span>
-                    (5× margin). A {{ formatAmount(SIDE_FEE, 2) }} LIT protocol fee funds difficulty
-                    recording and settlement and is not returned.
-                  </p>
-                </div>
-
-                <div class="flex flex-wrap items-center gap-2 pt-1">
-                  <button
-                    v-if="row.mine && !row.pending"
-                    type="button"
-                    class="sf-btn-ask rounded-xl px-4 py-2 text-[12.5px]"
-                    :disabled="!canCancel"
-                    @click="emit('cancel', row.offer)"
-                  >
-                    Cancel &amp; return {{ formatAmount(row.offer.lit, 2) }} LIT
-                  </button>
-                  <button
-                    v-else-if="!row.pending && !row.issue"
-                    type="button"
-                    class="rounded-xl px-4 py-2 text-[12.5px]"
-                    :class="row.takerLong ? 'sf-btn-bid' : 'sf-btn-ask'"
-                    :disabled="!canFill"
-                    @click="emit('fill', row.offer)"
-                  >
-                    {{
-                      connected
-                        ? `Review & fill · lock ${formatAmount(row.takerLitNeeded, 2)} LIT`
-                        : "Preview fill"
-                    }}
-                  </button>
-                  <a
-                    class="sf-btn-outline inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-[12px]"
-                    :href="boxUrlFor(row.offer.box.boxId, row.offer.box.transactionId, 'lithos')"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                  >
-                    <span>Explorer</span>
-                    <external-link-icon class="h-3.5 w-3.5" />
-                  </a>
-                  <button
-                    type="button"
-                    class="ml-auto text-[12px] font-medium text-[color:var(--sf-muted)] hover:text-[color:var(--sf-ink)]"
-                    @click="expandedId = null"
-                  >
-                    Close
-                  </button>
-                </div>
-              </div>
-
-              <!-- Right: Interactive Payout Curve -->
-              <div
-                class="rounded-2xl border border-[color:var(--sf-line)] bg-[color:var(--sf-card)] p-3.5"
-              >
-                <forward-payout-preview
-                  :terms="row.offer.terms"
-                  :long="row.takerLong"
-                  :fee="row.takerLitNeeded > row.stake ? row.takerLitNeeded - row.stake : SIDE_FEE"
-                  :reference-difficulty="referenceDifficulty"
-                  compact
-                />
-              </div>
-            </div>
-          </div>
-        </transition>
       </div>
     </div>
-
-    <!-- Empty State -->
-    <div v-else class="px-4 py-5 text-center">
-      <p class="text-[13px] text-[color:var(--sf-muted)]">
-        {{
-          !live
-            ? "Syncing live difficulty forward offers from Hergmes…"
-            : rows.length === 0
-              ? "No open offers on the book yet."
-              : "No offers match these filters."
-        }}
-      </p>
-      <div class="mt-3 flex flex-wrap items-center justify-center gap-2">
-        <button
-          v-if="hasActiveFilters"
-          type="button"
-          class="sf-btn-outline rounded-xl px-3.5 py-1.5 text-[12px]"
-          @click="resetFilters"
-        >
-          Clear filters
+    <div v-else class="empty" role="status">
+      <strong>{{
+        !live
+          ? "Syncing order book…"
+          : active || side !== "All"
+            ? "No matching offers"
+            : "No open offers yet"
+      }}</strong>
+      <template v-if="live">
+        <button v-if="active || side !== 'All'" @click="reset">Show all offers</button>
+        <button v-else @click="emit('open-create')">
+          Create the first offer <arrow-up-right-icon size="14" />
         </button>
-        <button
-          type="button"
-          class="sf-btn-cobalt rounded-xl px-3.5 py-1.5 text-[12px]"
-          @click="emit('open-create')"
-        >
-          Create an offer
-        </button>
-      </div>
+      </template>
     </div>
-
-    <!-- Footer & Pager -->
-    <div
-      v-if="visible.length"
-      class="flex flex-wrap items-center justify-between gap-2 border-t border-[color:var(--sf-line)] bg-[color:var(--sf-well-soft)]/30 px-3.5 py-1.5 text-[11.5px] text-[color:var(--sf-muted)]"
-    >
-      <span>
-        <template v-if="filtered.length > 0">
-          Showing {{ formatInteger(page * pageSize + 1) }}–{{
-            formatInteger(Math.min(filtered.length, (page + 1) * pageSize))
-          }}
-          of {{ formatInteger(filtered.length) }}
-        </template>
-      </span>
-
-      <div v-if="pages > 1" class="sf-mono flex items-center gap-1">
-        <button
-          type="button"
-          class="sf-btn-outline grid h-6 w-6 place-items-center rounded-lg text-[12px] disabled:opacity-40"
-          :disabled="page === 0"
-          aria-label="First page"
-          @click="page = 0"
-        >
-          «
-        </button>
-        <button
-          type="button"
-          class="sf-btn-outline grid h-6 w-6 place-items-center rounded-lg text-[12px] disabled:opacity-40"
-          :disabled="page === 0"
-          aria-label="Previous page"
-          @click="page--"
-        >
-          ‹
-        </button>
-        <span class="px-2 text-[11px] font-semibold text-[color:var(--sf-ink-2)]">
-          {{ page + 1 }} / {{ pages }}
-        </span>
-        <button
-          type="button"
-          class="sf-btn-outline grid h-6 w-6 place-items-center rounded-lg text-[12px] disabled:opacity-40"
-          :disabled="page + 1 >= pages"
-          aria-label="Next page"
-          @click="page++"
-        >
-          ›
-        </button>
-        <button
-          type="button"
-          class="sf-btn-outline grid h-6 w-6 place-items-center rounded-lg text-[12px] disabled:opacity-40"
-          :disabled="page + 1 >= pages"
-          aria-label="Last page"
-          @click="page = pages - 1"
-        >
-          »
-        </button>
-      </div>
-    </div>
-  </section>
+    <footer v-if="pages > 1">
+      <span>{{ filtered.length }} offers</span>
+      <button :disabled="page === 0" @click="page--">Previous</button>
+      {{ page + 1 }} / {{ pages }}
+      <button :disabled="page === pages - 1" @click="page++">Next</button>
+    </footer>
+  </template>
 </template>
 
 <style scoped>
-.book-row:hover {
+.book-head,
+.book-tools,
+.side-filter,
+.filter,
+.action,
+.checks,
+.checks label,
+footer,
+.applied,
+.contract,
+.row-info a,
+.empty button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.book-head {
+  padding: 0 var(--inset);
+  justify-content: space-between;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--sf-line);
+}
+.book-tools {
+  gap: 12px;
+  min-height: 54px;
+}
+.side-filter {
+  gap: 3px;
+}
+.side-filter button,
+.filter,
+footer button {
+  font-weight: 550;
+  color: var(--sf-muted);
+  font-size: 12px;
+  min-height: 32px;
+  border-radius: 9px;
+  padding: 0 10px;
+}
+.side-filter button:hover,
+footer button:hover:not(:disabled),
+.filter:hover {
   background: var(--sf-well-soft);
 }
-
-.book-row.is-expanded {
-  background: rgba(var(--sf-cobalt-rgb), 0.06);
+.side-filter button[aria-pressed="true"],
+.filter.active,
+.filter[aria-expanded="true"] {
+  color: var(--sf-cobalt);
+  background: var(--sf-cobalt-soft);
 }
-
-.mobile-label {
-  display: block;
-  font-size: 9.5px;
+.side-filter button:nth-child(2)[aria-pressed="true"] {
+  color: var(--sf-bid);
+  background: var(--sf-bid-soft);
+}
+.side-filter button:nth-child(3)[aria-pressed="true"] {
+  color: var(--sf-ask);
+  background: var(--sf-ask-soft);
+}
+.filter {
+  border: 1px solid var(--sf-line-strong);
+  gap: 6px;
+}
+.filters,
+.applied,
+.row-info {
+  font-size: 12px;
+  color: var(--sf-muted);
+  padding: 13px var(--inset);
+  background: var(--sf-well-soft);
+  border-bottom: 1px solid var(--sf-line);
+}
+.applied {
+  flex-wrap: wrap;
+  padding-block: 8px;
+}
+.applied button,
+.checks button {
+  margin-left: auto;
+  color: var(--sf-cobalt);
+}
+.inputs {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: 1.4fr 1fr 1fr;
+}
+.inputs select,
+.inputs input {
+  background: var(--sf-card);
+  border-radius: 8px;
+  color: var(--sf-ink);
+  max-width: 100%;
+  width: 100%;
+  height: 36px;
+  padding: 0 10px;
+  margin-top: 4px;
+  border: 1px solid var(--sf-line);
+}
+.inputs label {
+  min-width: 0;
+}
+.inputs input:focus-visible {
+  border-color: var(--sf-line-cobalt);
+}
+.checks {
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  margin-top: 12px;
+}
+.checks input {
+  accent-color: var(--sf-cobalt);
+}
+.filters summary {
+  cursor: pointer;
   font-weight: 600;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--sf-dim);
+  padding: 10px 0 4px;
 }
-
-.offer-book {
-  container-type: inline-size;
+.book-grid {
+  display: grid;
+  grid-template-columns: 1.5fr 1fr 1fr 0.82fr 94px;
+  gap: 12px;
+  align-items: center;
+  text-align: right;
+  padding: 10px var(--inset);
+  font-weight: 600;
 }
-
-@container (min-width: 570px) {
-  .mobile-label {
+.book-grid > :first-child {
+  text-align: left;
+}
+.columns {
+  font-size: 11.5px;
+  color: var(--sf-muted);
+  font-weight: 500;
+  background: color-mix(in srgb, var(--sf-well-soft) 52%, transparent);
+}
+.columns span:last-child {
+  text-align: center;
+}
+.book-row {
+  --row-accent: var(--sf-cobalt);
+  --row-wash: var(--sf-cobalt-soft);
+  border-top: 1px solid var(--sf-line);
+  box-shadow: inset 0 0 0 0 transparent;
+  transition:
+    background-color 0.2s var(--sf-ease),
+    box-shadow 0.22s var(--sf-ease);
+}
+.book-row.tone-long {
+  --row-accent: var(--sf-bid);
+  --row-wash: var(--sf-bid-soft);
+}
+.book-row.tone-short {
+  --row-accent: var(--sf-ask);
+  --row-wash: var(--sf-ask-soft);
+}
+.book-row:hover,
+.book-row.expanded {
+  background-color: color-mix(in srgb, var(--row-wash) 44%, transparent);
+  box-shadow: inset 3px 0 0 0 var(--row-accent);
+}
+.contract svg {
+  color: var(--sf-muted);
+  transition: transform 0.2s;
+  flex-shrink: 0;
+}
+.contract[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+.contract:hover,
+.row-info a,
+.empty button {
+  color: var(--sf-cobalt);
+}
+.book-grid small,
+.amount span,
+.expires {
+  color: var(--sf-muted);
+  font-size: 11.5px;
+  font-weight: 450;
+}
+.book-grid small {
+  display: block;
+  margin-top: 1px;
+}
+.amount {
+  overflow-wrap: anywhere;
+}
+.action {
+  justify-content: center;
+  border-radius: 11px 11px 5px 11px;
+  font-weight: 650;
+  min-height: 35px;
+  gap: 5px;
+  font-size: 13px;
+  border: 1px solid var(--edge);
+  color: var(--tone);
+  background: var(--soft);
+}
+.action.long {
+  --tone: var(--sf-bid);
+  --soft: var(--sf-bid-soft);
+  --edge: var(--sf-line-bid);
+}
+.action.short {
+  --tone: var(--sf-ask);
+  --soft: var(--sf-ask-soft);
+  --edge: var(--sf-line-ask);
+}
+.action.mine {
+  --tone: var(--sf-muted);
+  --soft: transparent;
+  --edge: var(--sf-line-strong);
+}
+.action:hover:not(:disabled) {
+  box-shadow: 0 0 0 2px var(--edge);
+  transform: translateY(-1px);
+}
+.action svg,
+.row-info a svg,
+.empty button svg {
+  transition: transform 0.2s var(--sf-ease);
+}
+.action.long:hover:not(:disabled) svg {
+  transform: translate(2px, -2px);
+}
+.action.short:hover:not(:disabled) svg {
+  transform: translate(2px, 2px);
+}
+.row-info a:hover svg,
+.empty button:hover svg {
+  transform: translate(1.5px, -1.5px);
+}
+.collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  visibility: hidden;
+  transition:
+    grid-template-rows 0.26s var(--sf-ease),
+    opacity 0.2s ease,
+    visibility 0s linear 0.26s;
+}
+.collapse.open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  visibility: visible;
+  transition:
+    grid-template-rows 0.32s var(--sf-ease),
+    opacity 0.24s var(--sf-ease) 0.04s,
+    visibility 0s;
+}
+.collapse-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+.collapse-inner > :is(.filters, .row-info) {
+  transform: translateY(-4px);
+  transition: transform 0.3s var(--sf-ease);
+}
+.collapse.open > .collapse-inner > :is(.filters, .row-info) {
+  transform: translateY(0);
+}
+.row-info {
+  line-height: 1.8;
+  overflow-wrap: anywhere;
+}
+.row-info a {
+  width: fit-content;
+  margin-top: 5px;
+}
+.empty {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: center;
+  padding: 34px 12px;
+}
+.empty strong {
+  font: 600 17px var(--sf-font-display);
+}
+.empty button {
+  min-height: 34px;
+}
+footer {
+  padding: 8px var(--inset);
+  font-size: 12px;
+  color: var(--sf-muted);
+  border-top: 1px solid var(--sf-line);
+}
+footer span {
+  margin-right: auto;
+}
+.book-grid .mobile-only {
+  display: none;
+}
+@media (max-width: 1100px) {
+  .filter span {
     display: none;
   }
-  .book-grid {
-    display: grid;
-    grid-template-columns: minmax(86px, 0.7fr) minmax(123px, 2fr) minmax(72px, 0.65fr) minmax(60px, 0.65fr) minmax(65px, 0.7fr) minmax(90px, 0.8fr);
+  .book-tools {
+    gap: 6px;
   }
-  .book-number {
+  .book-grid {
+    gap: 8px;
+    grid-template-columns: 1.5fr 1fr 1fr 0.85fr 80px;
+  }
+}
+@media (max-width: 980px) {
+  .book-head.positions-only {
+    display: none;
+  }
+  .book-tools {
+    width: 100%;
+    justify-content: space-between;
+  }
+  .filter span {
+    display: inline;
+  }
+  .side-filter button,
+  .filter {
+    min-height: 37px;
+  }
+}
+@media (max-width: 650px) {
+  .book-grid {
+    grid-template-columns: 1.25fr 1fr 1fr;
+    gap: 8px 10px;
+    padding: 13px;
+    text-align: left;
+  }
+  .book-grid .desktop-only,
+  .columns {
+    display: none;
+  }
+  .book-grid .mobile-only {
+    display: initial;
+  }
+  .book-grid small.mobile-only {
+    display: block;
+  }
+  .book-grid small {
+    font-size: 11px;
+  }
+  .contract {
+    gap: 2px;
+  }
+  .contract svg {
+    width: 12px;
+  }
+  .amount {
     text-align: right;
   }
-}
-
-.sf-drawer-enter-active {
-  transition:
-    opacity 0.22s var(--sf-ease),
-    transform 0.24s var(--sf-ease);
-}
-.sf-drawer-leave-active {
-  transition:
-    opacity 0.14s ease,
-    transform 0.14s ease;
-}
-.sf-drawer-enter-from,
-.sf-drawer-leave-to {
-  opacity: 0;
-  transform: translateY(-6px);
+  .expires {
+    grid-column: span 2;
+  }
+  .action {
+    min-height: 38px;
+  }
+  .inputs {
+    grid-template-columns: 1fr 1fr;
+  }
+  .inputs label:first-child {
+    grid-column: span 2;
+  }
+  .inputs input,
+  .inputs select {
+    font-size: 16px;
+  }
 }
 </style>

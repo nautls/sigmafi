@@ -16,6 +16,7 @@ import PortfolioHealthGauge from "./components/PortfolioHealthGauge.vue";
 import PortfolioRepaymentLadder from "./components/PortfolioRepaymentLadder.vue";
 import ZcAssetChip from "./components/ZcAssetChip.vue";
 import ZcOrderMark from "./components/ZcOrderMark.vue";
+import { usePortfolioFutures } from "./usePortfolioFutures";
 import AssetIcon from "@/components/AssetIcon.vue";
 import MarketCoin from "@/components/MarketCoin.vue";
 import { ERG_TOKEN_ID } from "@/constants";
@@ -60,6 +61,8 @@ const zc = useZcStore();
 const lithos = useLithosStore();
 const wallet = useWalletStore();
 const route = useRoute();
+const futures = usePortfolioFutures();
+const futuresCount = futures.count;
 
 type PortfolioTab = "lend" | "borrow" | "open" | "wraps" | "lithos" | "forwards";
 
@@ -181,16 +184,23 @@ const openItems = computed<OpenBoxItem[]>(() => [
   ...zc.portfolio.mintRequests.map((r): OpenBoxItem => ({ type: "mint", key: `mnt-${r.id}`, req: r }))
 ]);
 
-// If user landed on Portfolio with no explicit ?tab= and has no Lending bonds yet,
-// automatically focus Open Orders (or Borrowing) so cancellable orders aren't hidden.
+// Prefer a populated section for wallets with no lending bonds. Explicit choices always win.
 watch(
-  [() => zc.portfolio.loaded, () => lendPositions.value.length, () => borrowPositions.value.length, () => openItems.value.length],
-  ([loaded, lendCount, borrowCount, openCount]) => {
+  [
+    () => zc.portfolio.loaded,
+    () => lendPositions.value.length,
+    () => borrowPositions.value.length,
+    () => openItems.value.length,
+    futuresCount
+  ],
+  ([loaded, lendCount, borrowCount, openCount, futureCount]) => {
     if (!loaded || userPickedTab.value || lendCount > 0) return;
     if (openCount > 0) {
       activeTab.value = "open";
     } else if (borrowCount > 0) {
       activeTab.value = "borrow";
+    } else if (futureCount && activeTab.value === "lend") {
+      activeTab.value = "forwards";
     }
   },
   { immediate: true }
@@ -789,19 +799,21 @@ function previewUnwrap(w: ZcPortfolioWrap) {
       <section class="sf-terminal-plate overflow-hidden rounded-[20px]">
         <!-- Tab Bar -->
         <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[color:var(--sf-line)] px-4 py-2.5">
-          <div class="sf-seg flex-wrap" role="tablist" aria-label="Portfolio sections">
+          <div class="portfolio-tabs sf-seg flex-wrap" role="group" aria-label="Portfolio sections">
             <button
               type="button"
-              class="sf-seg-btn !h-7 !px-3 !text-[12px]"
+              class="sf-seg-btn text-[12px]"
               :class="activeTab === 'lend' ? 'is-active tone-bid' : ''"
+              :aria-pressed="activeTab === 'lend'"
               @click="selectTab('lend')"
             >
               Lending · {{ lendPositions.length }}
             </button>
             <button
               type="button"
-              class="sf-seg-btn !h-7 !px-3 !text-[12px]"
+              class="sf-seg-btn text-[12px]"
               :class="activeTab === 'borrow' ? 'is-active tone-ask' : ''"
+              :aria-pressed="activeTab === 'borrow'"
               @click="selectTab('borrow')"
             >
               <span>Borrowing · {{ borrowPositions.length }}</span>
@@ -814,24 +826,27 @@ function previewUnwrap(w: ZcPortfolioWrap) {
             </button>
             <button
               type="button"
-              class="sf-seg-btn !h-7 !px-3 !text-[12px]"
+              class="sf-seg-btn text-[12px]"
               :class="activeTab === 'open' ? 'is-active tone-cobalt' : ''"
+              :aria-pressed="activeTab === 'open'"
               @click="selectTab('open')"
             >
               Open Orders · {{ openItems.length }}
             </button>
             <button
               type="button"
-              class="sf-seg-btn !h-7 !px-3 !text-[12px]"
+              class="sf-seg-btn text-[12px]"
               :class="activeTab === 'wraps' ? 'is-active tone-cobalt' : ''"
+              :aria-pressed="activeTab === 'wraps'"
               @click="selectTab('wraps')"
             >
               Wraps &amp; Wallet · {{ zc.portfolio.wraps.length + zc.portfolio.walletTokens.length }}
             </button>
             <button
               type="button"
-              class="sf-seg-btn !h-7 !px-3 !text-[12px]"
+              class="sf-seg-btn text-[12px]"
               :class="activeTab === 'lithos' ? 'is-active tone-cobalt' : ''"
+              :aria-pressed="activeTab === 'lithos'"
               @click="selectTab('lithos')"
             >
               <span>Lithos · {{ lithos.trackedPositions.length }}</span>
@@ -844,11 +859,14 @@ function previewUnwrap(w: ZcPortfolioWrap) {
             </button>
             <button
               type="button"
-              class="sf-seg-btn !h-7 !px-3 !text-[12px]"
+              class="sf-seg-btn text-[12px]"
               :class="activeTab === 'forwards' ? 'is-active tone-cobalt' : ''"
+              :aria-pressed="activeTab === 'forwards'"
               @click="selectTab('forwards')"
             >
-              Difficulty Forwards
+              <span>
+                Difficulty Futures<span v-if="futuresCount !== null">&nbsp;·&nbsp;{{ futuresCount }}</span>
+              </span>
             </button>
           </div>
 
@@ -1789,6 +1807,7 @@ function previewUnwrap(w: ZcPortfolioWrap) {
         </div>
         <portfolio-forwards-panel
           v-else-if="activeTab === 'forwards'"
+          :futures="futures"
           :show-blocks="unit === 'blocks'"
         />
       </section>
@@ -1824,3 +1843,33 @@ function previewUnwrap(w: ZcPortfolioWrap) {
     </transition>
   </div>
 </template>
+
+<style scoped>
+.portfolio-tabs button {
+  min-height: 28px;
+  padding: 0 12px;
+}
+@media (max-width: 880px) {
+  .portfolio-tabs {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .portfolio-tabs button {
+    min-height: 38px;
+    padding: 4px;
+    white-space: normal;
+    line-height: 1.2;
+  }
+}
+@media (max-width: 360px) {
+  .portfolio-tabs button {
+    font-size: 11px;
+  }
+}
+@media (max-width: 540px) {
+  .portfolio-tabs {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+</style>

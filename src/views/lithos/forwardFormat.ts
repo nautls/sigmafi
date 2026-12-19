@@ -4,14 +4,13 @@ import {
   SIDE_FEE,
   windowEnd
 } from "@/services/lithos/forwards";
-import type { ForwardTerms } from "@/services/lithos/forwards";
+import type { ForwardWindow } from "@/services/lithos/forwards";
+import type { NextDifficulty } from "@/services/lithos/nextDifficulty";
 import { LONG_MAX } from "@/services/zc/boxes";
 
 export const BLOCK_MS = 120_000;
 export const ACCUMULATOR_DEPOSIT = 10_000_000_000n;
 export const SETTLE_REWARD = 2n * SIDE_FEE - ACCUMULATOR_DEPOSIT;
-export const SHORT_WINDOW_EPOCHS = 8;
-export const SHORT_WINDOW_MAX_MARGIN = 2_000n * LIT_UNIT;
 
 const integer = new Intl.NumberFormat("en-US");
 
@@ -182,7 +181,7 @@ export function marginShareText(amount: bigint | null, stake: bigint): string {
 export const epochStart = (epoch: number) => epoch * EPOCH_LENGTH + 1;
 export const epochEnd = (epoch: number) => (epoch + 1) * EPOCH_LENGTH;
 
-export function formatWindow(terms: ForwardTerms, blocks: boolean): string {
+export function formatWindow(terms: ForwardWindow, blocks: boolean): string {
   const from = blocks ? epochStart(terms.start) : terms.start;
   const through = blocks ? epochEnd(windowEnd(terms)) : windowEnd(terms);
   return from === through
@@ -242,6 +241,30 @@ export function formatShortDate(date: Date): string {
     minute: "2-digit",
     hour12: false
   });
+}
+
+export interface EstimateConfidence {
+  level: "weak" | "medium" | "strong" | "final";
+  label: "Weak" | "Medium" | "Strong" | "Final";
+  pct: number;
+}
+
+export function nextEstimateConfidence(
+  next: Pick<NextDifficulty, "epoch" | "fromHeight" | "exact">
+): EstimateConfidence {
+  const mined = next.fromHeight - (next.epoch - 1) * EPOCH_LENGTH;
+  const clamped = Math.max(0, Math.min(EPOCH_LENGTH, mined));
+  const pct = next.exact ? 100 : Math.floor((clamped / EPOCH_LENGTH) * 100);
+  if (next.exact) {
+    return { level: "final", label: "Final", pct: 100 };
+  }
+  if (clamped * 100 < EPOCH_LENGTH * 65) {
+    return { level: "weak", label: "Weak", pct };
+  }
+  if (clamped * 100 < EPOCH_LENGTH * 90) {
+    return { level: "medium", label: "Medium", pct };
+  }
+  return { level: "strong", label: "Strong", pct };
 }
 
 export type ForwardPositionTone = "cobalt" | "bid" | "ask" | "warn" | "neutral";

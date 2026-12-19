@@ -6,7 +6,6 @@ import {
   formatAmountSigned,
   formatDifficulty,
   formatEpochsCount,
-  formatInteger,
   formatLitCompact,
   formatMove,
   formatWindow,
@@ -26,13 +25,11 @@ const props = withDefaults(
     currentEpoch: number | null;
     ownedTrees?: ReadonlyMap<string, string>;
     title?: string;
-    eyebrow?: string;
     emptyText?: string;
   }>(),
   {
     ownedTrees: undefined,
     title: "Open Positions",
-    eyebrow: "Active On-Chain Forward Contracts",
     emptyText: "There are no open positions."
   }
 );
@@ -91,27 +88,9 @@ function badgeClass(tone: ReturnType<typeof positionStatusMeta>["tone"]) {
 
 <template>
   <section
-    class="sf-terminal-plate overflow-hidden rounded-[22px] rounded-bl-[6px]"
+    class="positions overflow-hidden rounded-b-[22px]"
     :aria-label="title"
   >
-    <div class="sf-panel-head flex flex-wrap items-center justify-between gap-2 px-4 py-3">
-      <div>
-        <div
-          class="sf-mono text-[9.5px] font-semibold uppercase tracking-[0.11em] text-[color:var(--sf-muted)]"
-        >
-          {{ eyebrow }}
-        </div>
-        <h2 class="sf-display text-[17px] font-bold text-[color:var(--sf-ink)]">
-          {{ title }}
-        </h2>
-      </div>
-      <span
-        v-if="live"
-        class="sf-mono rounded-[7px] border border-[color:var(--sf-line)] bg-[color:var(--sf-well-inset)] px-2.5 py-1 text-[11px] font-semibold text-[color:var(--sf-muted)]"
-      >
-        {{ formatInteger(rows.length) }} open
-      </span>
-    </div>
 
     <div v-if="rows.length" class="divide-y divide-[color:var(--sf-line)]">
       <!-- Desktop Header -->
@@ -131,7 +110,14 @@ function badgeClass(tone: ReturnType<typeof positionStatusMeta>["tone"]) {
       <div
         v-for="row in rows"
         :key="row.position.box.boxId"
-        class="pos-grid grid grid-cols-2 items-center gap-x-3 gap-y-2 px-4 py-3 text-[12.5px] transition-colors hover:bg-[color:var(--sf-well-soft)] lg:grid-cols-none"
+        class="pos-grid pos-row grid grid-cols-2 items-center gap-x-3 gap-y-2 px-4 py-3 text-[12.5px] lg:grid-cols-none"
+        :class="
+          row.mySide === 'long'
+            ? 'tone-long'
+            : row.mySide === 'short'
+              ? 'tone-short'
+              : 'tone-cobalt'
+        "
       >
         <!-- Window + Side Pill (if owned) -->
         <div class="col-span-2 min-w-0 lg:col-span-1">
@@ -257,7 +243,7 @@ function badgeClass(tone: ReturnType<typeof positionStatusMeta>["tone"]) {
         <!-- Explorer Link -->
         <div class="flex justify-end">
           <a
-            class="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-transparent text-[color:var(--sf-muted)] transition-colors hover:border-[color:var(--sf-line)] hover:bg-[color:var(--sf-card)] hover:text-[color:var(--sf-cobalt)]"
+            class="pos-explorer inline-flex h-7 w-7 items-center justify-center rounded-lg border border-transparent text-[color:var(--sf-muted)] transition-colors hover:border-[color:var(--sf-line)] hover:bg-[color:var(--sf-card)] hover:text-[color:var(--sf-cobalt)]"
             :href="boxUrlFor(row.position.box.boxId, row.position.box.transactionId, 'lithos')"
             aria-label="View position in explorer"
             title="Inspect position box in explorer"
@@ -286,13 +272,51 @@ function badgeClass(tone: ReturnType<typeof positionStatusMeta>["tone"]) {
   color: var(--sf-dim);
 }
 
-@media (min-width: 1024px) {
+.positions {
+  container-type: inline-size;
+}
+.pos-row {
+  --row-accent: var(--sf-cobalt);
+  --row-wash: var(--sf-cobalt-soft);
+  box-shadow: inset 0 0 0 0 transparent;
+  transition:
+    background-color 0.2s var(--sf-ease),
+    box-shadow 0.22s var(--sf-ease);
+}
+.pos-row.tone-long {
+  --row-accent: var(--sf-bid);
+  --row-wash: var(--sf-bid-soft);
+}
+.pos-row.tone-short {
+  --row-accent: var(--sf-ask);
+  --row-wash: var(--sf-ask-soft);
+}
+.pos-row:hover {
+  background-color: color-mix(in srgb, var(--row-wash) 40%, transparent);
+  box-shadow: inset 3px 0 0 0 var(--row-accent);
+}
+.pos-explorer svg {
+  transition: transform 0.2s var(--sf-ease);
+}
+.pos-explorer:hover svg {
+  transform: translate(1.5px, -1.5px);
+}
+@container (min-width: 800px) {
   .mobile-label {
     display: none;
   }
   .pos-grid {
     display: grid;
-    grid-template-columns: minmax(170px, 1.5fr) 112px 92px 116px minmax(120px, 1.15fr) 128px 44px;
+    grid-template-columns: minmax(155px, 1.4fr) 93px 66px 92px minmax(104px, 1fr) 110px 28px;
   }
+}
+@container (max-width: 799.99px) {
+  .pos-grid:first-child { display: none; }
+  .pos-grid:not(:first-child) {grid-template-columns:repeat(3,minmax(0,1fr));}
+  .pos-grid:not(:first-child)>* {text-align:left;}
+  .pos-grid:not(:first-child)>:first-child {grid-column:span 2;}
+}
+@container (max-width: 460px) {
+  .pos-grid:not(:first-child) {grid-template-columns:repeat(2,minmax(0,1fr));}
 }
 </style>

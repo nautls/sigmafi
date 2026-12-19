@@ -1,719 +1,882 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { ChevronDownIcon } from "@zhuowenli/vue-feather-icons";
+import { computed, onMounted, onUnmounted, ref, useId, watch } from "vue";
 import {
   difficultyMove,
-  epochEnd,
   epochStart,
   formatDifficulty,
-  formatEpochsCount,
   formatInteger,
   formatMove,
-  formatSpanBlocks
+  formatSpanBlocks,
+  nextEstimateConfidence
 } from "../forwardFormat";
 import {
-  difficultyHistory,
+  type DifficultyPoint,
   EPOCH_LENGTH,
-  MIN_LEAD,
+  epochOf,
+  MAX_WINDOW,
   trailingDifficultyAverages
 } from "@/services/lithos/forwards";
-import type { ForwardAccumulator } from "@/services/lithos/forwards";
+import type { NextDifficulty } from "@/services/lithos/nextDifficulty";
 
 const props = defineProps<{
-  accumulator: ForwardAccumulator | null;
-  currentEpoch: number | null;
-  liveEpochDifficulty?: { epoch: number; difficulty: bigint } | null;
-  showBlocks: boolean;
+  history: DifficultyPoint[];
+  averages: DifficultyPoint[];
+  span: number;
+  height?: number;
+  next: NextDifficulty | null;
+  estimating: boolean;
   unavailable: boolean;
+  strike: bigint | null;
 }>();
-
-const emit = defineEmits<{
-  (e: "pick-start", epoch: number): void;
-}>();
-
+const blocks = defineModel<boolean>("blocks", { required: true });
 const range = ref(64);
-const span = ref(8);
-const mode = ref<"epoch" | "mean">("epoch");
-const hoveredEpoch = ref<number | null>(null);
-const svgRef = ref<SVGSVGElement | null>(null);
+const showAverage = ref(true);
+const chart = ref<HTMLElement>();
+const width = ref(760);
+const cursor = ref<number | null>(null);
+const id = useId();
+const epoch = computed(() => (props.height ? epochOf(props.height) : null));
+const mined = computed(() =>
+  props.height && epoch.value !== null ? props.height - epoch.value * EPOCH_LENGTH : 0
+);
+const left = computed(() => EPOCH_LENGTH - mined.value);
+const confidence = computed(() => (props.next ? nextEstimateConfidence(props.next) : null));
+const current = computed(() => props.history.at(-1)?.difficulty ?? null);
+const change = computed(() => {
+  const prev = props.history.at(-2)?.difficulty;
+  return prev && current.value ? difficultyMove(current.value, prev) : null;
+});
+const nextMove = computed(() =>
+  props.next && current.value ? difficultyMove(props.next.difficulty, current.value) : null
+);
+const mean = computed(() => props.averages.at(-1)?.difficulty);
+const nextMean = computed<bigint | null>(() => {
+  const projected = props.next;
+  if (!projected || !Number.isInteger(props.span) || props.span <= 1 || props.span > MAX_WINDOW) {
+    return null;
+  }
+  const need = props.span - 1;
+  if (props.history.length < need) return null;
+  const tail = props.history.slice(-need);
+  if (tail.at(-1)?.epoch !== projected.epoch - 1) return null;
+  return (
+    trailingDifficultyAverages(
+      [...tail, { epoch: projected.epoch, difficulty: projected.difficulty }],
+      props.span
+    ).at(-1)?.difficulty ?? null
+  );
+});
+const data = computed(() =>
+  props.history
+    .map((p, i) => ({ ...p, mean: props.averages[i]?.difficulty ?? null }))
+    .slice(-range.value)
+);
+watch([range, epoch, () => !!props.next], () => (cursor.value = null));
+let observer: ResizeObserver;
+onMounted(() => {
+  observer = new ResizeObserver(([entry]) => {
+    if (entry.contentRect.width) width.value = entry.contentRect.width;
+  });
+  observer.observe(chart.value!);
+});
+onUnmounted(() => observer.disconnect());
 
-const DEPTHS = [16, 32, 64, 128] as const;
-const WINDOWS = [4, 8, 16, 40, 80, 120] as const;
-
-const SVG_W = 860;
-const SVG_H = 183;
-const PAD = { t: 18, r: 16, b: 30, l: 58 };
-const FRACTIONS = [0, 0.25, 0.5, 0.75, 1];
-
-interface SeriesPoint {
-  epoch: number;
-  difficulty: bigint | null;
-  isLiveHeader?: boolean;
+function coordLabel(ep: number) {
+  return formatInteger(blocks.value ? epochStart(ep) : ep);
 }
 
-const fullHistory = computed<SeriesPoint[]>(() => {
-  if (!props.accumulator) return [];
-  const base: SeriesPoint[] = difficultyHistory(props.accumulator).map((pt) => ({
-    epoch: pt.epoch,
-    difficulty: pt.difficulty
+const plot = computed(() => {
+  const rows = data.value;
+  const values = rows
+    .flatMap((p) => [p.difficulty, showAverage.value ? p.mean : null])
+    .filter((v): v is bigint => v !== null)
+    .map(Number);
+  if (values.length < 2 || rows.length < 2) return null;
+  if (props.next) {
+    values.push(Number(props.next.difficulty));
+    if (showAverage.value && nextMean.value !== null) {
+      values.push(Number(nextMean.value));
+    }
+  }
+  const hi = Math.max(...values),
+    lo = Math.min(...values);
+  const h = width.value < 500 ? 164 : width.value < 720 ? 184 : 204;
+  const base = h - 26;
+  const min = Math.max(0, lo - Math.max((hi - lo) * 0.1, hi * 0.006));
+  const max = hi + Math.max((hi - lo) * 0.1, hi * 0.006);
+  const end = width.value - 55;
+  const start = 6;
+  const steps = Math.max(1, rows.length - (props.next ? 0 : 1));
+  const dx = (end - start) / steps;
+  const x = (i: number) => start + i * dx;
+  const y = (d: bigint) => 9 + ((base - 9) * (max - Number(d))) / (max - min);
+  const ticks = Array.from({ length: 5 }, (_, i) => ({
+    y: 9 + ((base - 9) * i) / 4,
+    value: formatDifficulty(max - ((max - min) * i) / 4, 2)
   }));
-  const live = props.liveEpochDifficulty;
-  if (live && live.epoch > props.accumulator.lastEpoch) {
-    // Fill any unrecorded gap epochs with null so the live tip epoch sits at the right x-coordinate
-    for (let ep = props.accumulator.lastEpoch + 1; ep < live.epoch; ep++) {
-      base.push({ epoch: ep, difficulty: null });
-    }
-    base.push({ epoch: live.epoch, difficulty: live.difficulty, isLiveHeader: true });
-  }
-  return base;
-});
-
-const series = computed<SeriesPoint[]>(() => {
-  const hist = fullHistory.value;
-  if (!hist.length) return [];
-  if (mode.value === "mean") {
-    return trailingDifficultyAverages(hist, span.value).slice(-range.value);
-  }
-  return hist.slice(-range.value);
-});
-
-const historyByEpoch = computed(() => {
-  const map = new Map<number, SeriesPoint>();
-  for (const pt of series.value) {
-    map.set(pt.epoch, pt);
-  }
-  return map;
-});
-
-const futureSlots = computed(() => Math.max(5, Math.round(range.value / 10)));
-
-const chartModel = computed(() => {
-  const pts = series.value;
-  const nums = pts.flatMap((p) => (p.difficulty === null ? [] : [Number(p.difficulty)]));
-  if (!nums.length) return null;
-
-  const hi = Math.max(...nums);
-  const lo = Math.min(...nums);
-  // Keep vertical relief expressive without anchoring at zero
-  const floor = Math.max(0, lo - (hi - lo) * 0.42 - hi * 0.02);
-  const ceil = hi + (hi - floor) * 0.14;
-  const ySpan = Math.max(1, ceil - floor);
-
-  const innerW = SVG_W - PAD.l - PAD.r;
-  const innerH = SVG_H - PAD.t - PAD.b;
-  const baseline = PAD.t + innerH;
-
-  const firstEpoch = pts[0].epoch;
-  const tipEpoch = props.currentEpoch ?? pts[pts.length - 1].epoch;
-  const firstTradableEpoch = tipEpoch + MIN_LEAD;
-  const lastSlotEpoch = Math.max(pts[pts.length - 1].epoch, firstTradableEpoch + futureSlots.value - 1);
-  const slots = lastSlotEpoch - firstEpoch + 1;
-  const bw = innerW / slots;
-  const barW = Math.max(1.8, bw - Math.min(2.6, bw * 0.22));
-
-  const xOf = (ep: number) => PAD.l + (ep - firstEpoch) * bw;
-  const yOf = (val: number) => PAD.t + innerH - ((val - floor) / ySpan) * innerH;
-
-  const bars =
-    mode.value === "epoch"
-      ? pts
-          .filter((p): p is SeriesPoint & { difficulty: bigint } => p.difficulty !== null)
-          .map((p) => {
-            const x = xOf(p.epoch);
-            const y = yOf(Number(p.difficulty));
-            return {
-              point: p,
-              x,
-              y,
-              cx: x + barW / 2,
-              h: Math.max(2, baseline - y)
-            };
-          })
-      : [];
-
-  let linePath = "";
-  let areaPath = "";
-  const linePoints: { epoch: number; x: number; y: number; difficulty: bigint; isLiveHeader?: boolean }[] = [];
-  if (mode.value === "mean") {
-    let segment: { x: number; y: number }[] = [];
-    const flushSegment = () => {
-      if (!segment.length) return;
-      const d = segment.map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
-      linePath += (linePath ? " " : "") + d;
-      if (segment.length > 1) {
-        const first = segment[0];
-        const last = segment[segment.length - 1];
-        areaPath +=
-          (areaPath ? " " : "") +
-          `${d} L${last.x.toFixed(1)},${baseline.toFixed(1)} L${first.x.toFixed(1)},${baseline.toFixed(1)} Z`;
-      }
-      segment = [];
-    };
-    for (const p of pts) {
-      if (p.difficulty === null) {
-        flushSegment();
-        continue;
-      }
-      const x = xOf(p.epoch) + barW / 2;
-      const y = yOf(Number(p.difficulty));
-      segment.push({ x, y });
-      linePoints.push({
-        epoch: p.epoch,
-        x,
-        y,
-        difficulty: p.difficulty,
-        isLiveHeader: p.isLiveHeader
-      });
-    }
-    flushSegment();
-  }
-
-  const ticks = FRACTIONS.map((f) => {
-    const val = floor + ySpan * f;
-    return {
-      y: yOf(val),
-      label: formatDifficulty(BigInt(Math.round(val)), 1)
-    };
+  const count = Math.max(2, Math.min(7, Math.floor((end - start) / (blocks.value ? 100 : 76))));
+  const labels = Array.from({ length: count }, (_, i) => {
+    const at = Math.round(((rows.length - 1) * i) / (count - 1));
+    return { x: x(at), label: coordLabel(rows[at].epoch) };
   });
-
-  const labelStep = Math.max(1, Math.ceil(slots / 7));
-  const xLabels: { epoch: number; x: number; label: string }[] = [];
-  for (let i = 0; i < slots; i++) {
-    if ((slots - 1 - i) % labelStep === 0) {
-      const ep = firstEpoch + i;
-      xLabels.push({
-        epoch: ep,
-        x: xOf(ep) + bw / 2,
-        label: formatInteger(props.showBlocks ? epochStart(ep) : ep)
-      });
+  // Never join a line or shade an area across missing epoch records.
+  function paths(key: "difficulty" | "mean") {
+    const segments: { line: string; area: string }[] = [];
+    let line = "",
+      first = 0;
+    for (let i = 0; i < rows.length; i++) {
+      const d = rows[i][key];
+      if (d === null) continue;
+      if (!line) first = i;
+      line += (line ? " L" : "M") + x(i).toFixed(2) + "," + y(d).toFixed(2);
+      if (rows[i + 1]?.[key] == null) {
+        segments.push({ line, area: line + ` L${x(i)},${base} L${x(first)},${base} Z` });
+        line = "";
+      }
     }
+    return segments;
   }
-
-  const bandX = xOf(firstTradableEpoch);
-  const bandEnd = PAD.l + innerW;
-  const meanVal = nums.reduce((a, b) => a + b, 0) / nums.length;
-
+  const strike = props.strike;
   return {
-    firstEpoch,
-    lastSlotEpoch,
-    tipEpoch,
-    firstTradableEpoch,
-    slots,
-    bw,
-    barW,
-    baseline,
-    innerW,
-    innerH,
-    xOf,
-    yOf,
-    bars,
-    linePath,
-    areaPath,
-    linePoints,
+    h,
+    base,
+    start,
+    end,
+    dx,
+    x,
+    y,
     ticks,
-    xLabels,
-    bandX,
-    bandEnd,
-    lo,
-    hi,
-    meanVal
+    labels,
+    last: x(rows.length - 1),
+    difficulty: paths("difficulty"),
+    averages: paths("mean"),
+    strikeY:
+      strike && Number(strike) >= min && Number(strike) <= max && strike !== current.value
+        ? y(strike)
+        : null
   };
 });
 
-function onSvgMove(ev: PointerEvent) {
-  const m = chartModel.value;
-  const svg = svgRef.value;
-  if (!m || !svg) return;
-  const rect = svg.getBoundingClientRect();
-  if (rect.width <= 0) return;
-  const vx = ((ev.clientX - rect.left) / rect.width) * SVG_W;
-  const idx = Math.floor((vx - PAD.l) / m.bw);
-  if (idx >= 0 && idx < m.slots) {
-    hoveredEpoch.value = m.firstEpoch + idx;
-  } else {
-    hoveredEpoch.value = null;
-  }
+const lastIndex = computed(() => data.value.length - (props.next ? 0 : 1));
+const focus = computed(() => {
+  if (cursor.value === null || !plot.value) return;
+  const isNext = cursor.value === data.value.length;
+  const row =
+    isNext && props.next
+      ? { ...props.next, mean: nextMean.value }
+      : data.value[cursor.value];
+  if (!row) return;
+  const x = plot.value.x(cursor.value);
+  const cardWidth = isNext ? 196 : 168;
+  return {
+    ...row,
+    isNext,
+    x,
+    left: Math.max(
+      0,
+      Math.min(width.value - cardWidth, x > width.value / 2 ? x - cardWidth - 10 : x + 12)
+    )
+  };
+});
+function inspect(e: PointerEvent) {
+  if (!plot.value || !chart.value) return;
+  const x = e.clientX - chart.value.getBoundingClientRect().left;
+  cursor.value = Math.max(
+    0,
+    Math.min(lastIndex.value, Math.round((x - plot.value.start) / plot.value.dx))
+  );
 }
-
-function onSvgClick() {
-  const m = chartModel.value;
-  if (!m || hoveredEpoch.value === null) return;
-  if (hoveredEpoch.value >= m.firstTradableEpoch) {
-    emit("pick-start", hoveredEpoch.value);
-  }
+function step(direction: number) {
+  cursor.value = Math.max(
+    0,
+    Math.min(lastIndex.value, (cursor.value ?? data.value.length - 1) + direction)
+  );
 }
-
-const hoveredPoint = computed(() =>
-  hoveredEpoch.value === null ? null : historyByEpoch.value.get(hoveredEpoch.value) ?? null
-);
-
-const prevHoveredPoint = computed(() =>
-  hoveredEpoch.value === null ? null : historyByEpoch.value.get(hoveredEpoch.value - 1) ?? null
-);
-
-const hoveredMove = computed(() => {
-  const cur = hoveredPoint.value?.difficulty;
-  const prev = prevHoveredPoint.value?.difficulty;
-  if (cur == null || prev == null) return null;
-  return difficultyMove(cur, prev);
-});
-
-const hoveredLinePoint = computed(() => {
-  if (mode.value !== "mean" || hoveredEpoch.value === null || !chartModel.value) return null;
-  return chartModel.value.linePoints.find((p) => p.epoch === hoveredEpoch.value) ?? null;
-});
-
-const hoverCursorX = computed(() => {
-  const m = chartModel.value;
-  if (!m || hoveredEpoch.value === null) return null;
-  return m.xOf(hoveredEpoch.value) + m.bw / 2;
-});
-
-const tooltipLeft = computed(() => {
-  const cx = hoverCursorX.value;
-  if (cx === null) return "50%";
-  const pct = (cx / SVG_W) * 100;
-  return `min(${Math.min(73, Math.max(4, pct - 11))}%, calc(100% - 192px))`;
-});
-
-const isHoveringTradableFuture = computed(
-  () =>
-    hoveredEpoch.value !== null &&
-    chartModel.value !== null &&
-    hoveredEpoch.value >= chartModel.value.firstTradableEpoch
-);
-
-const latestSummaryPoint = computed(() => {
-  const pts = series.value;
-  for (let i = pts.length - 1; i >= 0; i--) {
-    if (pts[i].difficulty !== null) return pts[i];
-  }
-  return null;
-});
 </script>
 
 <template>
-  <section
-    class="sf-terminal-plate overflow-hidden rounded-[22px] rounded-tl-[6px]"
-    aria-labelledby="difficulty-heading"
-  >
-    <!-- Panel Header -->
-    <div class="sf-panel-head flex flex-wrap items-center justify-between gap-x-2.5 gap-y-1.5 px-3.5 py-1.5">
+  <section class="df-surface chart-card" aria-label="Ergo mining difficulty">
+    <div class="quotes">
       <div>
-        <div
-          class="sr-only"
-        >
-          Ergo Autolykos2 · 128-Block Epochs
-        </div>
-        <h2 id="difficulty-heading" class="sf-display text-[16px] font-bold text-[color:var(--sf-ink)]">
-          Difficulty by {{ showBlocks ? "Block Range" : "Epoch" }}
-        </h2>
-      </div>
-
-      <div class="flex flex-wrap items-center gap-2">
-        <!-- Mode Toggle -->
-        <div class="sf-seg" role="group" aria-label="Difficulty chart view">
-          <button
-            type="button"
-            class="sf-seg-btn px-2 py-0.5 text-[10.5px]"
-            :class="mode === 'epoch' ? 'is-active tone-cobalt' : ''"
-            :aria-pressed="mode === 'epoch'"
-            @click="mode = 'epoch'"
-          >
-            <span class="h-2 w-2 rounded-full bg-[color:var(--sf-cobalt)]" aria-hidden="true" />
-            <span>Per epoch</span>
-          </button>
-          <button
-            type="button"
-            class="sf-seg-btn px-2.5 py-1 text-[11px]"
-            :class="mode === 'mean' ? 'is-active tone-bid' : ''"
-            :aria-pressed="mode === 'mean'"
-            @click="mode = 'mean'"
-          >
-            <span class="h-2 w-2 rounded-full bg-[color:var(--sf-bid)]" aria-hidden="true" />
-            <span>Moving average</span>
-          </button>
-        </div>
-
-        <!-- Depth Range Selector -->
-        <div class="sf-seg" role="group" aria-label="Difficulty chart depth in epochs">
-          <button
-            v-for="count in DEPTHS"
-            :key="count"
-            type="button"
-            class="sf-seg-btn sf-mono px-1.5 py-0.5 text-[10.5px]"
-            :class="range === count ? 'is-active tone-cobalt' : ''"
-            :aria-pressed="range === count"
-            @click="range = count"
-          >
-            {{ count }}
-          </button>
-        </div>
-      </div>
-    </div>
-
-    <!-- Moving Average Window Sub-bar -->
-    <transition name="sf-swap">
-      <div
-        v-if="mode === 'mean'"
-        class="flex flex-wrap items-center justify-between gap-1.5 border-b border-[color:var(--sf-line)] bg-[color:var(--sf-well-soft)]/50 px-3.5 py-1.5"
-      >
-        <div class="flex flex-wrap items-center gap-2">
+        <h2 class="label-sm">Current difficulty</h2>
+        <div class="price">
+          <strong class="sf-serif">{{ current ? formatDifficulty(current, 3) : "—" }}</strong>
           <span
-            class="sf-mono text-[10px] font-semibold uppercase tracking-[0.09em] text-[color:var(--sf-muted)]"
+            v-if="change !== null"
+            :class="change >= 0 ? 'up' : 'down'"
+            title="Change from the last epoch"
+            >{{ formatMove(change, 2) }}</span
           >
-            Trailing window
-          </span>
-          <div class="sf-seg" role="group" aria-label="Moving average window in epochs">
-            <button
-              v-for="win in WINDOWS"
-              :key="win"
-              type="button"
-              class="sf-seg-btn sf-mono px-2 py-0.5 text-[11px]"
-              :class="span === win ? 'is-active tone-bid' : ''"
-              :aria-pressed="span === win"
-              @click="span = win"
-            >
-              {{ win }}
-            </button>
-          </div>
         </div>
-        <span class="sf-mono text-[11px] text-[color:var(--sf-muted)]">
-          {{ formatEpochsCount(span, showBlocks) }} · ~{{ formatSpanBlocks(span * EPOCH_LENGTH) }}
-        </span>
       </div>
-    </transition>
-
-    <!-- Chart Body -->
-    <div v-if="chartModel" class="p-2">
-      <!-- Top Telemetry Bar -->
-      <div class="mb-1.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px]">
-        <div class="sf-mono flex flex-wrap items-center gap-x-3 gap-y-1 text-[color:var(--sf-muted)]">
-          <span v-if="latestSummaryPoint && latestSummaryPoint.difficulty !== null">
-            Latest:
-            <strong class="font-semibold text-[color:var(--sf-ink)]">
-              {{ formatDifficulty(latestSummaryPoint.difficulty, 2) }}
-            </strong>
-          </span>
-          <span>
-            Range:
-            <strong class="font-semibold text-[color:var(--sf-ink-2)]">
-              {{ formatDifficulty(chartModel.lo, 2) }} – {{ formatDifficulty(chartModel.hi, 2) }}
-            </strong>
-          </span>
-          <span>
-            Mean:
-            <strong class="font-semibold text-[color:var(--sf-ink-2)]">
-              {{ formatDifficulty(chartModel.meanVal, 2) }}
-            </strong>
-          </span>
+      <div class="forecast">
+        <div class="label-sm">
+          <i class="diamond" /> Next epoch {{ next?.exact ? "· final" : "est." }}
         </div>
-        <span class="sf-mono text-[10.5px] text-[color:var(--sf-bid)]">
-          Select a shaded epoch to set your offer start
-        </span>
-      </div>
-
-      <!-- Recessed SVG Stage -->
-      <div
-        class="sf-dock-well relative overflow-hidden rounded-xl border border-[color:var(--sf-line)] p-1"
-        @pointerleave="hoveredEpoch = null"
-      >
-        <svg
-          ref="svgRef"
-          :viewBox="`0 0 ${SVG_W} ${SVG_H}`"
-          class="block h-auto w-full select-none"
-          :class="isHoveringTradableFuture ? 'cursor-pointer' : 'cursor-crosshair'"
-          role="img"
-          :aria-label="
-            mode === 'mean'
-              ? `${span}-epoch moving average difficulty ranged from ${formatDifficulty(chartModel.lo)} to ${formatDifficulty(chartModel.hi)}`
-              : `Recorded epoch difficulty ranged from ${formatDifficulty(chartModel.lo)} to ${formatDifficulty(chartModel.hi)}`
-          "
-          @pointermove="onSvgMove"
-          @click="onSvgClick"
-        >
-          <defs>
-            <linearGradient id="dfBarGrad" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stop-color="var(--sf-cobalt)" stop-opacity="0.92" />
-              <stop offset="100%" stop-color="var(--sf-cobalt)" stop-opacity="0.22" />
-            </linearGradient>
-            <linearGradient id="dfLiveBarGrad" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stop-color="var(--sf-bid)" stop-opacity="0.7" />
-              <stop offset="100%" stop-color="var(--sf-bid)" stop-opacity="0.14" />
-            </linearGradient>
-            <linearGradient id="dfMeanAreaGrad" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stop-color="var(--sf-bid)" stop-opacity="0.26" />
-              <stop offset="100%" stop-color="var(--sf-bid)" stop-opacity="0.01" />
-            </linearGradient>
-            <pattern
-              id="dfFutureHatch"
-              width="7"
-              height="7"
-              patternUnits="userSpaceOnUse"
-              patternTransform="rotate(45)"
-            >
-              <line
-                x1="0"
-                y1="0"
-                x2="0"
-                y2="7"
-                stroke="var(--sf-bid)"
-                stroke-opacity="0.18"
-                stroke-width="2"
-              />
-            </pattern>
-          </defs>
-
-          <!-- Horizontal Gridlines + Y-Axis -->
-          <g v-for="t in chartModel.ticks" :key="t.y">
-            <line
-              :x1="PAD.l"
-              :x2="SVG_W - PAD.r"
-              :y1="t.y"
-              :y2="t.y"
-              stroke="var(--sf-line)"
-              stroke-dasharray="2 3"
-            />
-            <text
-              :x="PAD.l - 8"
-              :y="t.y + 3.2"
-              text-anchor="end"
-              fill="var(--sf-muted)"
-              font-size="10"
-              class="sf-mono"
-            >
-              {{ t.label }}
-            </text>
-          </g>
-
-          <!-- Future Tradable Window Zone ("windows start here") -->
-          <g v-if="chartModel.bandX < chartModel.bandEnd">
-            <rect
-              :x="chartModel.bandX"
-              :y="PAD.t"
-              :width="chartModel.bandEnd - chartModel.bandX"
-              :height="chartModel.baseline - PAD.t"
-              fill="url(#dfFutureHatch)"
-              rx="3"
-            />
-            <line
-              :x1="chartModel.bandX"
-              :y1="PAD.t"
-              :x2="chartModel.bandX"
-              :y2="chartModel.baseline"
-              stroke="var(--sf-bid)"
-              stroke-opacity="0.6"
-              stroke-width="1.2"
-              stroke-dasharray="4 3"
-            />
-            <text
-              :x="chartModel.bandX + 6"
-              :y="PAD.t + 12"
-              fill="var(--sf-bid)"
-              font-size="9.5"
-              font-weight="600"
-              class="sf-mono"
-            >
-              <tspan :x="chartModel.bandX + 6">windows</tspan>
-              <tspan :x="chartModel.bandX + 6" dy="11">start here</tspan>
-            </text>
-          </g>
-
-          <!-- Per-Epoch Bars -->
-          <g v-if="mode === 'epoch'">
-            <rect
-              v-for="bar in chartModel.bars"
-              :key="bar.point.epoch"
-              :x="bar.x"
-              :y="bar.y"
-              :width="chartModel.barW"
-              :height="bar.h"
-              :rx="Math.min(2.5, chartModel.barW / 2)"
-              :fill="bar.point.isLiveHeader ? 'url(#dfLiveBarGrad)' : 'url(#dfBarGrad)'"
-              :stroke="bar.point.isLiveHeader ? 'var(--sf-bid)' : 'none'"
-              :stroke-width="bar.point.isLiveHeader ? 1 : 0"
-              :stroke-dasharray="bar.point.isLiveHeader ? '2 2' : undefined"
-              :opacity="
-                hoveredEpoch === null || hoveredEpoch === bar.point.epoch ? 1 : 0.45
-              "
-              class="bar-rect"
-            />
-          </g>
-
-          <!-- Moving Average Area & Line -->
-          <g v-else>
-            <path v-if="chartModel.areaPath" :d="chartModel.areaPath" fill="url(#dfMeanAreaGrad)" />
-            <path
-              v-if="chartModel.linePath"
-              :d="chartModel.linePath"
-              fill="none"
-              stroke="var(--sf-bid)"
-              stroke-width="2.2"
-              stroke-linejoin="round"
-              stroke-linecap="round"
-              class="sf-draw"
-            />
-          </g>
-
-          <!-- Hover Vertical Guide + Active Point Halo -->
-          <line
-            v-if="hoverCursorX !== null"
-            :x1="hoverCursorX"
-            :x2="hoverCursorX"
-            :y1="PAD.t"
-            :y2="chartModel.baseline"
-            :stroke="isHoveringTradableFuture ? 'var(--sf-bid)' : 'var(--sf-cobalt)'"
-            stroke-opacity="0.55"
-            stroke-width="1"
-            stroke-dasharray="3 3"
-          />
-
-          <g v-if="hoveredLinePoint">
-            <circle
-              :cx="hoveredLinePoint.x"
-              :cy="hoveredLinePoint.y"
-              r="7.5"
-              fill="var(--sf-bid)"
-              fill-opacity="0.22"
-            />
-            <circle
-              :cx="hoveredLinePoint.x"
-              :cy="hoveredLinePoint.y"
-              r="3.8"
-              fill="var(--sf-bid)"
-              stroke="var(--sf-card)"
-              stroke-width="1.6"
-            />
-          </g>
-
-          <!-- Baseline & X-Axis Labels -->
-          <line
-            :x1="PAD.l"
-            :x2="SVG_W - PAD.r"
-            :y1="chartModel.baseline"
-            :y2="chartModel.baseline"
-            stroke="var(--sf-line-strong)"
-          />
-          <text
-            v-for="xl in chartModel.xLabels"
-            :key="xl.epoch"
-            :x="xl.x"
-            :y="SVG_H - 9"
-            text-anchor="middle"
-            fill="var(--sf-muted)"
-            font-size="10"
-            class="sf-mono"
+        <div v-if="next" class="price">
+          <strong class="sf-serif">{{ formatDifficulty(next.difficulty, 3) }}</strong>
+          <span
+            v-if="nextMove !== null"
+            :class="nextMove >= 0 ? 'up' : 'down'"
+            title="Change from current difficulty"
+            >{{ formatMove(nextMove, 2) }}</span
           >
-            {{ xl.label }}
-          </text>
+        </div>
+        <div v-else class="pending">
+          {{ !unavailable && (estimating || !height) ? "Estimating…" : "Unavailable" }}
+        </div>
+      </div>
+      <div class="clock">
+        <svg viewBox="0 0 46 46" aria-hidden="true">
+          <circle cx="23" cy="23" r="19" stroke="var(--sf-well)" stroke-width="4" />
+          <circle
+            class="arc"
+            cx="23"
+            cy="23"
+            r="19"
+            pathLength="128"
+            :stroke-dasharray="`${mined} 128`"
+            stroke="var(--sf-cobalt)"
+            stroke-width="4"
+            stroke-linecap="round"
+            transform="rotate(-90 23 23)"
+          />
+          <path
+            d="M23 13v10l7 4"
+            stroke="var(--sf-muted)"
+            stroke-width="1.8"
+            stroke-linecap="round"
+          />
         </svg>
-
-        <!-- Frosted Floating Tooltip -->
-        <transition name="sf-pop">
-          <div
-            v-if="hoveredEpoch !== null"
-            class="sf-popover pointer-events-none absolute top-3 z-20 min-w-[184px] rounded-xl px-3 py-2 text-[11px]"
-            :style="{ left: tooltipLeft }"
-          >
-            <div class="sf-mono flex items-center justify-between gap-2 font-semibold text-[color:var(--sf-ink)]">
-              <span>
-                {{
-                  showBlocks
-                    ? `Blocks ${formatInteger(epochStart(hoveredEpoch))}–${formatInteger(epochEnd(hoveredEpoch))}`
-                    : `Epoch ${formatInteger(hoveredEpoch)}`
-                }}
-              </span>
-              <span
-                v-if="hoveredEpoch === chartModel.tipEpoch"
-                class="rounded bg-[color:var(--sf-bid-soft)] px-1 py-[1px] text-[9px] uppercase text-[color:var(--sf-bid)]"
-              >
-                Now
-              </span>
-            </div>
-
-            <template v-if="hoveredPoint && hoveredPoint.difficulty !== null">
-              <div class="sf-mono mt-1.5 flex items-center justify-between gap-3">
-                <span class="flex items-center gap-1.5 text-[color:var(--sf-muted)]">
-                  <span
-                    class="h-2 w-2 rounded-full"
-                    :class="
-                      mode === 'mean' || hoveredPoint.isLiveHeader
-                        ? 'bg-[color:var(--sf-bid)]'
-                        : 'bg-[color:var(--sf-cobalt)]'
-                    "
-                  />
-                  <span>{{ mode === "mean" ? `${span}-ep mean` : "Difficulty" }}</span>
-                </span>
-                <strong class="font-bold text-[color:var(--sf-ink)]">
-                  {{ formatDifficulty(hoveredPoint.difficulty, 2) }}
-                </strong>
-              </div>
-              <div
-                v-if="hoveredMove !== null"
-                class="sf-mono mt-1 flex items-center justify-between gap-3"
-              >
-                <span class="text-[color:var(--sf-muted)]">vs prior epoch</span>
-                <span
-                  class="font-semibold"
-                  :class="
-                    hoveredMove >= 0
-                      ? 'text-[color:var(--sf-bid)]'
-                      : 'text-[color:var(--sf-ask)]'
-                  "
-                >
-                  {{ formatMove(hoveredMove, 2) }}
-                </span>
-              </div>
-              <div
-                v-if="hoveredPoint.isLiveHeader"
-                class="mt-1 text-[10px] text-[color:var(--sf-dim)]"
-              >
-                From live tip header (not yet recorded)
-              </div>
-            </template>
-
-            <template v-else-if="isHoveringTradableFuture">
-              <div class="mt-1.5 font-medium text-[color:var(--sf-bid)]">
-                Tradable window start
-              </div>
-              <div class="mt-0.5 text-[10.5px] text-[color:var(--sf-muted)]">
-                Click to create an offer starting here
-              </div>
-            </template>
-
-            <template v-else>
-              <div class="mt-1 text-[10.5px] text-[color:var(--sf-muted)]">
-                {{
-                  hoveredEpoch > chartModel.tipEpoch
-                    ? "Lead buffer — too soon for a window"
-                    : mode === "mean"
-                      ? `Needs ${span} recorded epochs before it`
-                      : "Not recorded in the accumulator yet"
-                }}
-              </div>
-            </template>
-          </div>
-        </transition>
+        <div>
+          <strong>Epoch {{ epoch === null ? "—" : formatInteger(epoch) }}</strong>
+          <span v-if="height">{{
+            left
+              ? `${left} block${left === 1 ? "" : "s"} left · ~${formatSpanBlocks(left)}`
+              : "Retarget on next block"
+          }}</span>
+          <span v-else>Awaiting chain</span>
+        </div>
       </div>
-
     </div>
 
-    <div v-else class="px-4 py-7 text-center text-[12.5px] text-[color:var(--sf-muted)]">
-      {{
-        !accumulator
-          ? unavailable
-            ? "Difficulty history unavailable."
-            : "Syncing the difficulty accumulator…"
-          : `No complete ${span}-epoch moving average window in the selected range.`
-      }}
+    <div class="tools">
+      <div class="legend">
+        <span><i /> Difficulty</span>
+        <button
+          v-if="span > 1 && averages.length"
+          type="button"
+          :aria-pressed="showAverage"
+          :title="`Trailing ${span}-epoch moving average. Change the contract length to adjust it.`"
+          @click="showAverage = !showAverage"
+        >
+          <i /> MA {{ span }}
+          <b v-if="showAverage">{{ mean ? formatDifficulty(mean, 2) : "—" }}</b>
+          <span
+            v-if="showAverage && nextMean !== null"
+            class="ma-next"
+            :title="
+              next?.exact
+                ? `Next epoch final MA ${span}`
+                : `Estimated next epoch MA ${span} incorporating next difficulty estimate`
+            "
+            >→ {{ formatDifficulty(nextMean, 2) }}</span
+          >
+        </button>
+        <span v-if="plot?.strikeY != null" class="strike-key"><i /> Strike</span>
+      </div>
+      <div class="ranges" role="group" aria-label="History in epochs">
+        <button
+          v-for="n in [16, 32, 64, 128]"
+          :key="n"
+          type="button"
+          :aria-pressed="range === n"
+          :aria-label="`Last ${n} epochs`"
+          @click="range = n"
+        >
+          {{ n }}
+        </button>
+      </div>
     </div>
+    <div
+      ref="chart"
+      class="chart"
+      :tabindex="plot ? 0 : undefined"
+      role="group"
+      aria-label="Difficulty history. Use the arrow keys to inspect epochs."
+      @pointermove="inspect"
+      @pointerdown="inspect"
+      @pointerleave="cursor = null"
+      @blur="cursor = null"
+      @keydown.left.prevent="step(-1)"
+      @keydown.right.prevent="step(1)"
+      @keydown.esc="cursor = null"
+    >
+      <svg v-if="plot" :viewBox="`0 0 ${width} ${plot.h}`" class="series" aria-hidden="true">
+        <defs>
+          <linearGradient :id="id + '-fill'" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stop-color="var(--sf-cobalt)" stop-opacity=".33" />
+            <stop offset="1" stop-color="var(--sf-cobalt)" stop-opacity=".012" />
+          </linearGradient>
+        </defs>
+        <g v-for="tick in plot.ticks" :key="tick.y">
+          <line
+            :x1="plot.start"
+            :x2="plot.end"
+            :y1="tick.y"
+            :y2="tick.y"
+            stroke="var(--sf-line)"
+            stroke-dasharray="3 4"
+          />
+          <text :x="width - 1" :y="tick.y + 4" text-anchor="end">{{ tick.value }}</text>
+        </g>
+        <g v-for="(tick, i) in plot.labels" :key="tick.x">
+          <line :x1="tick.x" :x2="tick.x" y1="9" :y2="plot.base" stroke="var(--sf-grid)" />
+          <text
+            :x="tick.x"
+            :y="plot.h - 5"
+            :text-anchor="i === 0 ? 'start' : i === plot.labels.length - 1 ? 'end' : 'middle'"
+          >
+            {{ tick.label }}
+          </text>
+        </g>
+        <g :key="range" class="draw">
+          <g v-for="(segment, i) in plot.difficulty" :key="i">
+            <path :d="segment.area" :fill="`url(#${id}-fill)`" />
+            <path :d="segment.line" stroke="var(--sf-cobalt)" stroke-width="2.2" />
+          </g>
+          <g v-if="showAverage && span > 1">
+            <path
+              v-for="(segment, i) in plot.averages"
+              :key="i"
+              :d="segment.line"
+              stroke="var(--violet)"
+              stroke-width="1.9"
+            />
+          </g>
+          <line
+            v-if="plot.strikeY !== null"
+            class="strike-line"
+            :x1="plot.start"
+            :x2="plot.end"
+            y1="0"
+            y2="0"
+            :style="{ transform: `translateY(${plot.strikeY}px)` }"
+            stroke="var(--sf-muted)"
+            stroke-dasharray="5 4"
+          />
+        </g>
+        <g v-if="current">
+          <g
+            v-if="showAverage && span > 1 && nextMean !== null"
+            stroke="var(--violet)"
+            stroke-width="1.6"
+          >
+            <line
+              v-if="mean"
+              class="forecast-link"
+              :x1="plot.last"
+              :y1="plot.y(mean)"
+              :x2="plot.end"
+              :y2="plot.y(nextMean)"
+              stroke-dasharray="3 3"
+            />
+            <path
+              d="M0 -4L4 0L0 4L-4 0Z"
+              :transform="`translate(${plot.end} ${plot.y(nextMean)})`"
+              fill="var(--sf-card)"
+            />
+          </g>
+          <g v-if="next" stroke="var(--sf-cobalt)" stroke-width="1.7">
+            <line
+              class="forecast-link"
+              :x1="plot.last"
+              :y1="plot.y(current)"
+              :x2="plot.end"
+              :y2="plot.y(next.difficulty)"
+              stroke-dasharray="3 3"
+            />
+            <path
+              d="M0 -5L5 0L0 5L-5 0Z"
+              :transform="`translate(${plot.end} ${plot.y(next.difficulty)})`"
+              fill="var(--sf-card)"
+            />
+          </g>
+          <circle
+            :cx="plot.last"
+            :cy="plot.y(current)"
+            r="8"
+            fill="var(--sf-cobalt-glow)"
+            class="halo"
+          />
+          <circle
+            :cx="plot.last"
+            :cy="plot.y(current)"
+            r="4"
+            fill="var(--sf-cobalt)"
+            stroke="var(--sf-card)"
+            stroke-width="1.5"
+          />
+        </g>
+        <g v-if="focus">
+          <line
+            :x1="focus.x"
+            :x2="focus.x"
+            y1="7"
+            :y2="plot.base"
+            stroke="var(--sf-muted)"
+            stroke-dasharray="2 3"
+          />
+          <circle
+            v-if="focus.difficulty"
+            :cx="focus.x"
+            :cy="plot.y(focus.difficulty)"
+            r="4"
+            fill="var(--sf-cobalt)"
+            stroke="var(--sf-card)"
+            stroke-width="2"
+          />
+          <circle
+            v-if="showAverage && focus.mean && span > 1"
+            :cx="focus.x"
+            :cy="plot.y(focus.mean)"
+            r="3.2"
+            fill="var(--violet)"
+            stroke="var(--sf-card)"
+            stroke-width="1.4"
+          />
+        </g>
+      </svg>
+      <div v-else class="placeholder">
+        {{ unavailable ? "Difficulty history unavailable" : "Waiting for difficulty history…" }}
+      </div>
+      <transition name="sf-pop">
+        <div
+          v-if="focus"
+          role="status"
+          class="cursor-card"
+          :class="{ 'is-next': focus.isNext }"
+          :style="{ left: focus.left + 'px' }"
+        >
+          <strong>{{ blocks ? "Block" : "Epoch" }} {{ coordLabel(focus.epoch) }}</strong>
+          <div>
+            {{ focus.isNext ? (next?.exact ? "Final" : "Estimate") : "Difficulty" }}
+            <b>{{ focus.difficulty ? formatDifficulty(focus.difficulty, 3) : "—" }}</b>
+          </div>
+          <div v-if="showAverage && span > 1 && (!focus.isNext || focus.mean !== null)">
+            {{ focus.isNext ? `MA ${span} ${next?.exact ? "final" : "est."}` : `MA ${span}` }}
+            <b>{{ focus.mean ? formatDifficulty(focus.mean, 3) : "—" }}</b>
+          </div>
+          <div v-if="focus.isNext && confidence" class="confidence-row">
+            <span>Confidence</span>
+            <span class="conf-pill" :class="`conf-${confidence.level}`">
+              <i />{{ confidence.label }} · {{ confidence.pct }}%
+            </span>
+          </div>
+        </div>
+      </transition>
+    </div>
+    <footer>
+      <label>
+        <select v-model="blocks" aria-label="Display units">
+          <option :value="false">Epochs</option>
+          <option :value="true">Blocks</option></select
+        ><chevron-down-icon size="13" />
+      </label>
+      <span v-if="next && !next.exact">
+        {{ mined < EPOCH_LENGTH * 0.9 ? "Early estimate" : "Estimated" }} · {{ mined }} of
+        {{ EPOCH_LENGTH }} blocks mined
+      </span>
+      <span v-else-if="next"
+        >Next difficulty fixed at block {{ formatInteger(next.fromHeight) }}</span
+      >
+      <span v-else-if="height && !estimating">Waiting for complete header data</span>
+    </footer>
   </section>
 </template>
 
 <style scoped>
-.bar-rect {
-  transition:
-    opacity 0.16s var(--sf-ease),
-    height 0.42s var(--sf-ease),
-    y 0.42s var(--sf-ease);
+.chart-card {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  border-radius: 8px 26px 26px 26px;
+  padding: var(--inset) var(--inset) 10px;
+}
+.chart-card::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background:
+    radial-gradient(ellipse at 8% -30%, var(--sf-cobalt-soft), transparent 60%),
+    radial-gradient(
+      ellipse at 92% 125%,
+      color-mix(in srgb, var(--violet) 10%, transparent),
+      transparent 60%
+    );
+}
+.quotes,
+.clock,
+.tools,
+.legend,
+.ranges,
+.price,
+footer,
+footer label,
+.forecast .label-sm,
+.legend > * {
+  display: flex;
+  align-items: center;
+}
+.quotes {
+  gap: clamp(20px, 3vw, 48px);
+}
+.price {
+  gap: 10px;
+  margin-top: 5px;
+  flex-wrap: wrap;
+}
+.price strong {
+  font-size: clamp(30px, 2.65vw, 40px);
+  font-weight: 560;
+  line-height: 1.06;
+  letter-spacing: -0.04em;
+}
+.forecast .label-sm {
+  gap: 6px;
+}
+.diamond {
+  width: 8px;
+  height: 8px;
+  border: 1.5px solid var(--sf-cobalt);
+  transform: rotate(45deg);
+}
+.forecast .price strong {
+  color: var(--sf-ink-2);
+}
+.price span {
+  font-size: 11.5px;
+  padding: 3px 6px;
+  border-radius: 7px;
+  font-weight: 600;
+}
+.up {
+  color: var(--sf-bid);
+  background: var(--sf-bid-soft);
+}
+.down {
+  color: var(--sf-ask);
+  background: var(--sf-ask-soft);
+}
+.pending {
+  font-size: 14px;
+  padding: 8px 0;
+  color: var(--sf-muted);
+}
+.clock {
+  gap: 10px;
+  margin-left: auto;
+  color: var(--sf-ink-2);
+}
+.clock svg {
+  width: 42px;
+  fill: none;
+}
+.clock span {
+  display: block;
+  font-size: 11.5px;
+  color: var(--sf-muted);
+}
+.arc {
+  transition: stroke-dasharray 0.6s var(--sf-ease);
+}
+.tools,
+footer {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.tools {
+  margin: 14px 0 10px;
+}
+.legend {
+  gap: 16px;
+  color: var(--sf-ink-2);
+  font-size: 12px;
+  font-weight: 500;
+}
+.legend > * {
+  gap: 6px;
+}
+.legend i {
+  height: 2.5px;
+  width: 16px;
+  border-radius: 4px;
+  background: var(--sf-cobalt);
+}
+.legend button {
+  min-height: 32px;
+}
+.legend button i {
+  background: var(--violet);
+}
+.legend button[aria-pressed="false"] {
+  opacity: 0.6;
+  text-decoration: line-through;
+}
+.legend b {
+  font-weight: 600;
+  color: var(--violet);
+}
+.legend .ma-next {
+  font-size: 11px;
+  font-weight: 550;
+  color: color-mix(in srgb, var(--violet) 78%, var(--sf-muted));
+}
+.legend .strike-key i {
+  height: 0;
+  border-top: 1.5px dashed var(--sf-muted);
+  background: none;
+}
+.ranges {
+  gap: 2px;
+}
+.ranges button {
+  border-radius: 8px;
+  font-weight: 600;
+  font-size: 12px;
+  color: var(--sf-muted);
+  padding: 6px 10px;
+}
+.ranges button:hover,
+.ranges button[aria-pressed="true"] {
+  background: var(--sf-cobalt-soft);
+  color: var(--sf-cobalt);
+}
+.chart {
+  position: relative;
+  touch-action: pan-y;
+  user-select: none;
+}
+.series {
+  display: block;
+  width: 100%;
+  fill: none;
+  cursor: crosshair;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  overflow: visible;
+}
+.series text {
+  font: 11px var(--sf-font-mono);
+  fill: var(--sf-muted);
+}
+.draw {
+  animation: reveal 0.7s var(--sf-ease) both;
+}
+@keyframes reveal {
+  from {
+    clip-path: inset(0 100% 0 0);
+  }
+  to {
+    clip-path: inset(0);
+  }
+}
+.halo {
+  animation: pulse 2.6s ease-in-out infinite;
+}
+.strike-line {
+  transition: transform 0.3s var(--sf-ease);
+}
+.forecast-link {
+  animation: forecast-flow 1.8s linear infinite;
+}
+@keyframes forecast-flow {
+  to {
+    stroke-dashoffset: -12;
+  }
+}
+@keyframes pulse {
+  50% {
+    opacity: 0.3;
+  }
+}
+.cursor-card {
+  position: absolute;
+  top: 8%;
+  pointer-events: none;
+  width: 168px;
+  padding: 10px 12px;
+  background: var(--sf-card-glass);
+  backdrop-filter: blur(14px);
+  border-radius: 12px;
+  border: 1px solid var(--sf-line-strong);
+  font-size: 12px;
+  box-shadow: var(--sf-shadow-popover);
+}
+.cursor-card.is-next {
+  width: 196px;
+}
+.cursor-card div {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  color: var(--sf-muted);
+}
+.cursor-card b {
+  color: var(--sf-ink);
+}
+.confidence-row {
+  margin-top: 7px !important;
+  padding-top: 6px;
+  border-top: 1px solid var(--sf-line);
+}
+.conf-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1.5px 6.5px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 650;
+  line-height: 1.35;
+  white-space: nowrap;
+  color: var(--conf);
+  background: color-mix(in srgb, var(--conf) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--conf) 36%, transparent);
+}
+.conf-pill i {
+  width: 5.5px;
+  height: 5.5px;
+  border-radius: 999px;
+  background: var(--conf);
+  flex-shrink: 0;
+}
+.conf-weak {
+  --conf: var(--sf-danger);
+}
+.conf-medium {
+  --conf: #a16207;
+}
+:global(:root[data-theme="dark"] .conf-medium) {
+  --conf: #facc15;
+}
+.conf-strong,
+.conf-final {
+  --conf: var(--sf-bid);
+}
+.placeholder {
+  min-height: 185px;
+  display: grid;
+  place-items: center;
+  color: var(--sf-muted);
+}
+footer {
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: var(--sf-muted);
+}
+footer label {
+  position: relative;
+}
+footer select {
+  appearance: none;
+  padding: 6px 18px 6px 0;
+  background: transparent;
+  cursor: pointer;
+  font-weight: 600;
+}
+footer option {
+  background: var(--sf-card);
+}
+footer label svg {
+  position: absolute;
+  right: 0;
+  pointer-events: none;
+}
+@media (max-width: 1150px) and (min-width: 981px), (max-width: 690px) {
+  .quotes {
+    gap: 16px;
+  }
+  .clock svg {
+    display: none;
+  }
+  .price {
+    gap: 5px;
+  }
+  .price strong {
+    font-size: 27px;
+  }
+}
+@media (max-width: 620px) {
+  .chart-card {
+    padding: 15px 13px 7px;
+    border-radius: 7px 21px 21px 21px;
+  }
+  .quotes {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+  }
+  .clock {
+    grid-column: span 2;
+    justify-content: space-between;
+    margin: 0;
+  }
+  .clock div {
+    display: flex;
+    width: 100%;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11.5px;
+  }
+  .price {
+    gap: 4px;
+    margin-top: 4px;
+  }
+  .price strong {
+    font-size: clamp(21px, 6.5vw, 29px);
+  }
+  .price span {
+    font-size: 10.5px;
+    padding: 2px 4px;
+  }
+  .tools {
+    margin: 5px 0 8px;
+  }
+  .legend {
+    font-size: 11px;
+    gap: 9px;
+  }
+  .legend > * {
+    gap: 4px;
+  }
+  .legend i {
+    width: 10px;
+  }
+  .legend .strike-key,
+  .legend .ma-next {
+    display: none;
+  }
+  .ranges button {
+    padding: 8px 6px;
+    font-size: 11px;
+  }
+  footer {
+    font-size: 11px;
+  }
+}
+@media (max-width: 395px) {
+  .legend > span:first-child {
+    display: none;
+  }
+  .price span {
+    background: none;
+    padding: 0;
+  }
 }
 </style>
