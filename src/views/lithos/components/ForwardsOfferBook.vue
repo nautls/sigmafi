@@ -31,7 +31,7 @@ import {
   trailingDifficultyAverages,
   windowEnd
 } from "@/services/lithos/forwards";
-import { boxUrlFor } from "@/utils";
+import { boxUrlFor, explorerTxUrl } from "@/utils";
 
 interface OfferBookRow {
   offer: ForwardOffer;
@@ -107,7 +107,9 @@ const filteredBase = computed(() => {
     const { terms } = offer;
     const size = margin(terms);
     if (
-      (!allStates.value && (issue || pending)) ||
+      (!allStates.value &&
+        issue &&
+        !(pending && issue === "This offer can be filled from the next block.")) ||
       (mine && hideMine.value) ||
       (min !== null && size < min) ||
       (max !== null && size > max) ||
@@ -326,7 +328,7 @@ function endDate(terms: ForwardWindow) {
         class="book-row"
         :class="[
           row.mine ? 'tone-mine' : row.takerLong ? 'tone-long' : 'tone-short',
-          { expanded: expanded === row.offer.box.boxId }
+          { expanded: expanded === row.offer.box.boxId, 'is-pending': row.pending }
         ]"
       >
         <div class="book-grid">
@@ -353,7 +355,13 @@ function endDate(terms: ForwardWindow) {
             {{ formatAmount(row.size) }} <span>LIT</span>
           </div>
           <span class="expires">
-            <span v-if="row.pending">Pending</span>
+            <span
+              v-if="row.pending"
+              class="pending-badge"
+              title="In mempool · waiting for block confirmation"
+            >
+              <i aria-hidden="true" />Pending
+            </span>
             <span v-else-if="row.issue" :title="row.issue">{{
               row.issue === "Offer expired." ? "Expired" : "Unavailable"
             }}</span>
@@ -367,6 +375,7 @@ function endDate(terms: ForwardWindow) {
             v-if="row.mine"
             class="action mine"
             :disabled="!canCancel || row.pending"
+            :title="row.pending ? 'Waiting for block confirmation' : undefined"
             @click="emit('cancel', row.offer)"
           >
             Cancel
@@ -376,6 +385,7 @@ function endDate(terms: ForwardWindow) {
             class="action"
             :class="row.takerLong ? 'long' : 'short'"
             :disabled="!canFill || !!row.issue || row.pending"
+            :title="row.pending ? 'Waiting for block confirmation' : row.issue"
             @click="emit('fill', row.offer)"
           >
             <arrow-up-right-icon v-if="row.takerLong" size="16" /><arrow-down-right-icon
@@ -394,7 +404,11 @@ function endDate(terms: ForwardWindow) {
           <div class="collapse-inner">
             <div class="row-info">
               <p v-if="row.issue || row.pending">
-                {{ row.pending ? "Waiting for confirmation." : row.issue }}
+                {{
+                  row.pending
+                    ? "In mempool — waiting for block confirmation before this offer can be filled or cancelled."
+                    : row.issue
+                }}
               </p>
               <p>
                 Est. dates · {{ date(epochStart(row.offer.terms.start)) }} –
@@ -412,7 +426,11 @@ function endDate(terms: ForwardWindow) {
                 strike)
               </p>
               <a
-                :href="boxUrlFor(row.offer.box.boxId, row.offer.box.transactionId, 'lithos')"
+                :href="
+                  row.pending && row.offer.box.transactionId
+                    ? explorerTxUrl(row.offer.box.transactionId, 'lithos')
+                    : boxUrlFor(row.offer.box.boxId, row.offer.box.transactionId, 'lithos')
+                "
                 target="_blank"
                 rel="noopener noreferrer"
                 >View on Ergo <external-link-icon size="12"
@@ -632,10 +650,40 @@ footer button:hover:not(:disabled),
   --row-accent: var(--sf-ask);
   --row-wash: var(--sf-ask-soft);
 }
+.book-row.is-pending {
+  background-color: color-mix(in srgb, var(--sf-cobalt-soft) 24%, transparent);
+}
 .book-row:hover,
 .book-row.expanded {
   background-color: color-mix(in srgb, var(--row-wash) 44%, transparent);
   box-shadow: inset 3px 0 0 0 var(--row-accent);
+}
+.pending-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--sf-cobalt);
+  background: var(--sf-cobalt-soft);
+  border: 1px solid var(--sf-line-cobalt);
+  white-space: nowrap;
+}
+.pending-badge i {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--sf-cobalt);
+  flex-shrink: 0;
+  animation: pending-pulse 1.8s ease-in-out infinite;
+}
+@keyframes pending-pulse {
+  50% {
+    opacity: 0.3;
+  }
 }
 .contract svg {
   color: var(--sf-muted);

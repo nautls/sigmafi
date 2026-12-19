@@ -170,8 +170,17 @@ const error = computed(() => {
     return "Choose a length of 1–120 whole epochs.";
   if (!Number.isInteger(start.value) || start.value < earliest.value || start.value > latest.value)
     return `Choose a start from epoch ${formatInteger(earliest.value)} to ${formatInteger(latest.value)}.`;
-  if (!strike.value) return "Enter a positive strike in trillions, for example 62.5.";
-  if (!stake.value) return "Enter a positive LIT margin with up to 9 decimals.";
+  if (strikeInput.value && !strike.value)
+    return "Enter a positive strike in trillions, for example 62.5.";
+  if (marginInput.value && !stake.value)
+    return "Enter a positive LIT margin with up to 9 decimals.";
+  if (
+    !Number.isInteger(expiry.value) ||
+    expiry.value <= props.height + 1 ||
+    expiry.value > cutoff.value
+  )
+    return `Expiry must be between blocks ${props.height + 2} and ${cutoff.value}.`;
+  if (!strike.value || !stake.value) return "";
   return createIssue(terms.value, expiry.value, props.height);
 });
 const example = computed(() => {
@@ -203,7 +212,15 @@ function submit() {
     void wallet.connect("nautilus");
     return;
   }
-  if (!props.ready || !props.height || error.value || DISABLE_LITHOS_TX_SIGNING) return;
+  if (
+    !props.ready ||
+    !props.height ||
+    !strike.value ||
+    !stake.value ||
+    error.value ||
+    DISABLE_LITHOS_TX_SIGNING
+  )
+    return;
   emit("review", {
     kind: "create",
     makerLong: long.value,
@@ -483,7 +500,10 @@ defineExpose({
       class="submit"
       :class="long ? 'sf-btn-bid' : 'sf-btn-ask'"
       type="submit"
-      :disabled="DISABLE_LITHOS_TX_SIGNING || (wallet.connected && (!height || !ready || !!error))"
+      :disabled="
+        DISABLE_LITHOS_TX_SIGNING ||
+        (wallet.connected && (!height || !ready || !strike || !stake || !!error))
+      "
     >
       {{
         DISABLE_LITHOS_TX_SIGNING
